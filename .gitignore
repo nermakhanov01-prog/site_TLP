@@ -1,0 +1,85 @@
+# dependencies
+/node_modules/
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing
+/coverage/
+
+# next.js
+/.next/
+/out/
+
+# production
+/build/
+
+# os / misc
+.DS_Store
+Thumbs.db
+
+# secrets & env files (keep only safe templates)
+.env
+.env.*
+!.env.example
+!.env.test.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials*.json
+*.secret*
+
+# working SQLite databases, WAL/SHM, locks & temp files
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+/data/*.bak
+/data/*.lock
+/data/*.tmp
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# personal data, legacy exports & client documents
+/data/*.json
+/data/uploads/
+/data/documents/
+/data/client-docs/
+*.csv
+*.xlsx
+*.xls
+
+# issued invoice PDF storage (outside public/)
+/data/invoice-docs/
+invoice-docs/
+
+# local backups & archives
+/data/backups/
+/backups/
+backups/
+/.backups/
+*.tar.gz
+*.tgz
+*.bak
+
+# diagnostic materials, audit dumps & runtime logs
+/audit/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+/tmp/
+
+# typescript & generated Next.js types
+*.tsbuildinfo
+next-env.d.ts
