@@ -35,7 +35,7 @@ export function ProductCard({
     product.type === "product" ? typeProductLabel : typeServiceLabel;
   const href = `/${locale}/shop/${product.id}`;
   const productCurrency = normalizeCurrencyCode(product.currency);
-  const converted = productCurrency !== displayCurrency;
+  void displayCurrency;
 
   return (
     <article className="group flex h-full flex-col border border-line/80 bg-white transition duration-300 hover:border-gold/50 hover:shadow-[0_18px_40px_-28px_rgba(11,28,57,0.45)]">
@@ -79,14 +79,8 @@ export function ProductCard({
         )}
 
         <p className="mt-5 font-display text-2xl text-navy md:text-3xl">
-          {converted ? "≈ " : ""}
-          {formatDisplayPrice(product.price, product.currency, displayCurrency)}
+          {formatDisplayPrice(product.price, productCurrency)}
         </p>
-        {converted && (
-          <p className="mt-1 text-xs text-muted">
-            {formatDisplayPrice(product.price, product.currency, productCurrency)}
-          </p>
-        )}
 
         <div className="mt-5 flex flex-col gap-2">
           <AddToCartButton

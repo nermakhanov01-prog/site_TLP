@@ -57,6 +57,12 @@ describe("amount in words: KK", () => {
       assert.equal(amountInWords(minor, "KZT", "kk"), expected);
     });
   }
+
+  it("formats USD and RUB currencies accurately in Kazakh (RUB minor = копейка)", () => {
+    assert.equal(amountInWords(502, "RUB", "kk"), "Бес рубль 02 копейка");
+    assert.equal(amountInWords(100, "RUB", "kk"), "Бір рубль 00 копейка");
+    assert.equal(amountInWords(250, "USD", "kk"), "Екі АҚШ доллары 50 цент");
+  });
 });
 
 describe("amount in words: guards", () => {

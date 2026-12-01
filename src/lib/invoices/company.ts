@@ -1,4 +1,5 @@
-import { getDb, withImmediateTransaction } from "@/lib/db";
+import { getDb, nextMonotonicIso, withImmediateTransaction } from "@/lib/db";
+import { getBusinessPhoneErrorMessage } from "@/lib/phone";
 import { InvoiceError } from "./errors";
 import { assertInvoiceSchemaReady } from "./schema";
 import { safeText } from "./text";
@@ -161,7 +162,9 @@ export function parseCompanySettingsInput(
   if (email && !validateEmail(email)) bad("email", "Некорректный e-mail");
 
   const phone = text("phone", 40);
-  if (phone && !validatePhoneLoose(phone)) bad("phone", "Некорректный телефон");
+  if (phone && !validatePhoneLoose(phone)) {
+    bad("phone", getBusinessPhoneErrorMessage("ru"));
+  }
 
   const prefix = text("invoicePrefix", 8).toUpperCase();
   if (!validateInvoicePrefix(prefix)) {
@@ -224,45 +227,80 @@ export function parseCompanySettingsInput(
 }
 
 export function updateCompanySettings(
-  input: Omit<CompanySettings, "updatedAt">
+  input: Omit<CompanySettings, "updatedAt">,
+  options?: { ifUpdatedAt?: string }
 ): CompanySettings {
   assertInvoiceSchemaReady();
-  withImmediateTransaction((db) => {
-    db.prepare(
-      `UPDATE company_settings SET
-         legal_name = ?, short_name = ?, bin = ?, legal_address = ?, phone = ?, email = ?,
-         website = ?, bank_name = ?, bik = ?, iban = ?, kbe = ?, knp = ?,
-         director_name = ?, director_position = ?, vat_payer = ?, vat_rate_bp = ?,
-         vat_certificate = ?, invoice_prefix = ?, default_due_days = ?, default_currency = ?,
-         default_purpose = ?, default_terms = ?, updated_at = ?
-       WHERE id = 1`
-    ).run(
-      input.legalName,
-      input.shortName,
-      input.bin,
-      input.legalAddress,
-      input.phone,
-      input.email,
-      input.website,
-      input.bankName,
-      input.bik,
-      input.iban,
-      input.kbe,
-      input.knp,
-      input.directorName,
-      input.directorPosition,
-      input.vatPayer ? 1 : 0,
-      input.vatRateBp,
-      input.vatCertificate,
-      input.invoicePrefix,
-      input.defaultDueDays,
-      input.defaultCurrency,
-      input.defaultPurpose,
-      input.defaultTerms,
-      new Date().toISOString()
-    );
+  return withImmediateTransaction((db) => {
+    const current = db
+      .prepare("SELECT updated_at FROM company_settings WHERE id = 1")
+      .get() as { updated_at: string } | undefined;
+    if (!current) {
+      throw new InvoiceError(
+        "module_not_migrated",
+        503,
+        "Настройки компании не инициализированы (повторите миграцию модуля счетов)."
+      );
+    }
+    if (options?.ifUpdatedAt && options.ifUpdatedAt !== current.updated_at) {
+      throw new InvoiceError(
+        "conflict",
+        409,
+        "Настройки компании были изменены в другом окне. Обновите страницу."
+      );
+    }
+
+    const nextUpdated = nextMonotonicIso(current.updated_at);
+    const info = db
+      .prepare(
+        `UPDATE company_settings SET
+           legal_name = ?, short_name = ?, bin = ?, legal_address = ?, phone = ?, email = ?,
+           website = ?, bank_name = ?, bik = ?, iban = ?, kbe = ?, knp = ?,
+           director_name = ?, director_position = ?, vat_payer = ?, vat_rate_bp = ?,
+           vat_certificate = ?, invoice_prefix = ?, default_due_days = ?, default_currency = ?,
+           default_purpose = ?, default_terms = ?, updated_at = ?
+         WHERE id = 1 AND updated_at = ?`
+      )
+      .run(
+        input.legalName,
+        input.shortName,
+        input.bin,
+        input.legalAddress,
+        input.phone,
+        input.email,
+        input.website,
+        input.bankName,
+        input.bik,
+        input.iban,
+        input.kbe,
+        input.knp,
+        input.directorName,
+        input.directorPosition,
+        input.vatPayer ? 1 : 0,
+        input.vatRateBp,
+        input.vatCertificate,
+        input.invoicePrefix,
+        input.defaultDueDays,
+        input.defaultCurrency,
+        input.defaultPurpose,
+        input.defaultTerms,
+        nextUpdated,
+        current.updated_at
+      );
+
+    if (info.changes !== 1) {
+      throw new InvoiceError(
+        "conflict",
+        409,
+        "Настройки компании были изменены конкурентным запросом. Повторите попытку."
+      );
+    }
+
+    const row = db
+      .prepare("SELECT * FROM company_settings WHERE id = 1")
+      .get() as CompanyRow;
+    return rowToSettings(row);
   });
-  return getCompanySettings();
 }
 
 /** Fields that must be present before the first invoice can be issued. */

@@ -3,6 +3,8 @@ import type { AIExtractedDocument } from "../types";
 export type DocumentExtractOptions = {
   /** Max characters of text to return */
   maxChars: number;
+  /** Aborted when the client disconnects */
+  signal?: AbortSignal;
 };
 
 /**

@@ -1,3 +1,4 @@
+import { AIAbortError } from "../errors";
 import { PDF_MIME } from "../limits";
 import { DocumentError } from "./errors";
 import { clipText, normalizeText } from "./text";
@@ -18,7 +19,8 @@ export const pdfExtractor: DocumentExtractor = {
     return buf.subarray(0, 1024).toString("latin1").includes("%PDF-");
   },
 
-  async extract(buf, { maxChars }) {
+  async extract(buf, { maxChars, signal }) {
+    if (signal?.aborted) throw new AIAbortError();
     const { getDocumentProxy } = await import("unpdf");
 
     let pdf: Awaited<ReturnType<typeof getDocumentProxy>>;
@@ -33,12 +35,16 @@ export const pdfExtractor: DocumentExtractor = {
 
     try {
       const totalPages = pdf.numPages;
+      if (!totalPages || totalPages <= 0) {
+        throw new DocumentError("empty");
+      }
       const pagesToRead = Math.min(totalPages, MAX_PDF_PAGES);
       const chunks: string[] = [];
       let length = 0;
       let truncated = totalPages > pagesToRead;
 
       for (let pageNumber = 1; pageNumber <= pagesToRead; pageNumber++) {
+        if (signal?.aborted) throw new AIAbortError();
         const page = await pdf.getPage(pageNumber);
         const content = await page.getTextContent();
         let pageText = "";

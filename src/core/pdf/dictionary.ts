@@ -178,6 +178,10 @@ export type PdfDictionary = {
     errorBusy: string;
     errorNotFound: string;
     errorLimitExceeded: string;
+    errorForbidden: string;
+    printDialogOpenedNotice: string;
+    printPopupBlockedNotice: string;
+    printErrorNotice: string;
   };
 };
 
@@ -265,7 +269,7 @@ const dictionaries: Record<PdfLocale, PdfDictionary> = {
       total: "Итого",
       itemsCount: "Позиций",
       mixedCurrencyNote:
-        "Конвертация разных валют в тенге выполнена по ориентировочному внутреннему курсу платформы и не является официальным рыночным курсом.",
+        "Суммы по разным валютам сгруппированы отдельно без конвертации и не суммируются между собой.",
     },
     orderStatuses: {
       new: "Новый",
@@ -388,6 +392,13 @@ const dictionaries: Record<PdfLocale, PdfDictionary> = {
       errorBusy: "Сервер сейчас формирует другие документы. Повторите через пару секунд.",
       errorNotFound: "Выбранная запись не найдена или была удалена.",
       errorLimitExceeded: "Превышены допустимые ограничения документа.",
+      errorForbidden: "Доступ к формированию этого PDF запрещён.",
+      printDialogOpenedNotice:
+        "Диалог печати браузера открыт. Завершите печать в окне браузера (браузер не подтверждает завершение физической печати).",
+      printPopupBlockedNotice:
+        "Браузер заблокировал всплывающее окно печати. Откройте PDF в новой вкладке или скачайте файл для печати.",
+      printErrorNotice:
+        "Не удалось автоматически открыть диалог печати. Откройте PDF в новой вкладке или скачайте файл.",
     },
   },
   kk: {
@@ -473,7 +484,7 @@ const dictionaries: Record<PdfLocale, PdfDictionary> = {
       total: "Барлығы",
       itemsCount: "Позициялар",
       mixedCurrencyNote:
-        "Әртүрлі валюталарды теңгеге айырбастау платформаның шамамен ішкі бағамы бойынша орындалды және ресми нарықтық бағам емес.",
+        "Әртүрлі валюталар бойынша сомалар айырбастаусыз бөлек топтастырылған және өзара қосылмайды.",
     },
     orderStatuses: {
       new: "Жаңа",
@@ -595,6 +606,13 @@ const dictionaries: Record<PdfLocale, PdfDictionary> = {
       errorBusy: "Сервер басқа құжаттарды жасауда. Бірнеше секундтан кейін қайталаңыз.",
       errorNotFound: "Таңдалған жазба табылмады немесе жойылған.",
       errorLimitExceeded: "Құжат шектеулері асып кетті.",
+      errorForbidden: "Бұл PDF құжатын жасауға рұқсат жоқ.",
+      printDialogOpenedNotice:
+        "Браузердің басып шығару терезесі ашылды. Басып шығаруды браузер терезесінде аяқтаңыз (браузер нақты басып шығару аяқталғанын растамайды).",
+      printPopupBlockedNotice:
+        "Браузер қалқымалы терезені бұғаттады. Басып шығару үшін PDF файлын жаңа қойындыда ашыңыз немесе жүктеп алыңыз.",
+      printErrorNotice:
+        "Басып шығару терезесін автоматты түрде ашу мүмкін болмады. PDF файлын жаңа қойындыда ашыңыз немесе жүктеп алыңыз.",
     },
   },
 };

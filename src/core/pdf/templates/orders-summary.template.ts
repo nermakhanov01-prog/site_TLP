@@ -130,18 +130,22 @@ function buildOrdersSummaryDocument(
       });
     }
 
-    if (
-      options.showPrices &&
-      item.total !== undefined &&
-      item.currency !== undefined
-    ) {
+    if (options.showPrices) {
+      const priceText =
+        item.totalsByCurrency && item.totalsByCurrency.length > 1
+          ? item.totalsByCurrency
+              .map((b) => formatPdfMoney(b.total, b.currency))
+              .join("\n")
+          : item.total !== undefined && item.currency !== undefined
+            ? formatPdfMoney(item.total, item.currency)
+            : "—";
       row.push({
-        text: formatPdfMoney(item.total, item.currency),
+        text: priceText,
         fontSize: 9,
         bold: !item.isCancelled,
         color: item.isCancelled ? PDF_COLORS.muted : PDF_COLORS.navy,
         alignment: "right",
-        noWrap: true,
+        noWrap: !(item.totalsByCurrency && item.totalsByCurrency.length > 1),
       });
     }
 
@@ -167,25 +171,28 @@ function buildOrdersSummaryDocument(
   if (
     options.showPrices &&
     options.showTotal &&
-    data.activeTotal !== undefined &&
-    data.activeCurrency !== undefined
+    (data.activeTotalsByCurrency.length > 0 ||
+      data.cancelledTotalsByCurrency.length > 0)
   ) {
-    const totalLines: TotalLineItem[] = [
-      {
-        label: dict.ordersSummaryActiveTotal,
-        value: formatPdfMoney(data.activeTotal, data.activeCurrency),
-        emphasis: true,
-      },
-    ];
-
-    if (
-      data.cancelledOrdersCount > 0 &&
-      data.cancelledTotal !== undefined &&
-      data.cancelledCurrency !== undefined
-    ) {
+    const totalLines: TotalLineItem[] = [];
+    const multiActive = data.activeTotalsByCurrency.length > 1;
+    for (const bucket of data.activeTotalsByCurrency) {
       totalLines.push({
-        label: dict.ordersSummaryCancelledTotal,
-        value: formatPdfMoney(data.cancelledTotal, data.cancelledCurrency),
+        label: multiActive
+          ? `${dict.ordersSummaryActiveTotal} (${bucket.currency})`
+          : dict.ordersSummaryActiveTotal,
+        value: formatPdfMoney(bucket.total, bucket.currency),
+        emphasis: true,
+      });
+    }
+
+    const multiCancelled = data.cancelledTotalsByCurrency.length > 1;
+    for (const bucket of data.cancelledTotalsByCurrency) {
+      totalLines.push({
+        label: multiCancelled
+          ? `${dict.ordersSummaryCancelledTotal} (${bucket.currency})`
+          : dict.ordersSummaryCancelledTotal,
+        value: formatPdfMoney(bucket.total, bucket.currency),
         muted: true,
       });
     }
@@ -196,6 +203,17 @@ function buildOrdersSummaryDocument(
         width: 340,
         note: data.mixedCurrencies ? dict.totals.mixedCurrencyNote : undefined,
       })
+    );
+  }
+
+  if (data.hasMissingItemDetails) {
+    content.push(
+      buildNoticeBox(
+        options.locale === "kk"
+          ? "Кейбір тарихи тапсырыстарда позициялар тізімі сақталмаған — олар бойынша тапсырыстың бекітілген қорытынды сомасы көрсетілген."
+          : "Для части исторических заказов детализация позиций отсутствует — в сводке использован сохранённый итог заказа.",
+        "neutral"
+      )
     );
   }
 

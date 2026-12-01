@@ -518,6 +518,22 @@ function parseCookieValue(
   return undefined;
 }
 
+export function resolveAdminActor(request?: Request): string {
+  try {
+    const token = parseCookieValue(
+      request?.headers.get("cookie"),
+      ADMIN_COOKIE
+    );
+    const parsed = parseAndVerifyTokenSignature(token);
+    if (parsed?.sessionId) {
+      return `admin:${parsed.sessionId.slice(0, 12)}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return "admin";
+}
+
 export async function isAdminAuthenticated(request?: Request): Promise<boolean> {
   try {
     let token: string | undefined;

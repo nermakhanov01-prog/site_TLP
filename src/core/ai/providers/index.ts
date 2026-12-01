@@ -1,4 +1,11 @@
+import {
+  AIAbortError,
+  AIProviderError,
+  isAbortError,
+  logSafeAIDiagnostic,
+} from "../errors";
 import type {
+  AIDegradedReason,
   AIProvider,
   AIProviderGenerateInput,
   AIProviderGenerateOutput,
@@ -60,26 +67,86 @@ export class ProviderRouter {
   async generate(
     input: AIProviderGenerateInput
   ): Promise<AIProviderGenerateOutput> {
-    const fallbackOnly = input.context.fallbackOnly === true;
-    const available = this.providers.filter(
-      (p) => p.isAvailable() && (!fallbackOnly || p.name === "fallback")
-    );
-    if (available.length === 0) {
-      throw new Error("no_ai_providers_available");
+    if (input.signal?.aborted) {
+      throw new AIAbortError();
     }
 
+    const fallbackOnly = input.context.fallbackOnly === true;
+    const primaryProviders = this.providers.filter(
+      (p) => p.name !== "fallback"
+    );
+    const availablePrimary = fallbackOnly
+      ? []
+      : primaryProviders.filter((p) => p.isAvailable());
+    const fallbackProvider = this.providers.find(
+      (p) => p.name === "fallback" && p.isAvailable()
+    );
+
+    if (availablePrimary.length === 0 && !fallbackProvider) {
+      throw new AIProviderError("api_key_missing", {
+        provider: "router",
+        message: "no_ai_providers_available",
+      });
+    }
+
+    let degradedReason: AIDegradedReason | undefined;
+    let retryAfterSec: number | undefined;
     let lastError: unknown;
-    for (const provider of available) {
-      try {
-        return await provider.generate(input);
-      } catch (error) {
-        lastError = error;
-        console.error(`[ai-core:provider:${provider.name}]`, error);
+
+    if (fallbackOnly) {
+      degradedReason = "budget_exceeded";
+    } else if (availablePrimary.length === 0) {
+      degradedReason = "api_key_missing";
+    } else {
+      for (const provider of availablePrimary) {
+        if (input.signal?.aborted) {
+          throw new AIAbortError();
+        }
+        try {
+          const out = await provider.generate(input);
+          return {
+            ...out,
+            fallbackUsed: false,
+          };
+        } catch (error) {
+          // Never fall back or trigger additional work after client cancellation.
+          if (isAbortError(error) || input.signal?.aborted) {
+            throw error instanceof AIAbortError ? error : new AIAbortError();
+          }
+
+          lastError = error;
+          if (error instanceof AIProviderError) {
+            degradedReason = error.code;
+            retryAfterSec = error.retryAfterSec;
+          } else {
+            degradedReason = "provider_error";
+          }
+          logSafeAIDiagnostic(`provider:${provider.name}`, error, {
+            degradedReason,
+          });
+        }
       }
+    }
+
+    if (input.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
+    if (fallbackProvider) {
+      const out = await fallbackProvider.generate(input);
+      return {
+        ...out,
+        fallbackUsed: true,
+        degradedReason: degradedReason ?? "provider_error",
+        retryAfterSec,
+      };
     }
 
     throw lastError instanceof Error
       ? lastError
-      : new Error("all_ai_providers_failed");
+      : new AIProviderError("provider_error", {
+          provider: "router",
+          message: "all_ai_providers_failed",
+        });
   }
 }

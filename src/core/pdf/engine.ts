@@ -1,3 +1,6 @@
+import { logger } from "@/lib/observability/logger";
+import { recordPdfOutcome } from "@/lib/observability/metrics";
+import { trackActiveOperation } from "@/lib/observability/shutdown";
 import { getCompanyBranding } from "./branding";
 import { getPdfDictionary } from "./dictionary";
 import { PdfError } from "./errors";
@@ -66,32 +69,79 @@ export class PdfDocumentEngine {
 
     assertPdfAccess(actor, template.meta);
 
-    // Load data from SQLite first (short snapshot), then run PDF rendering outside DB lock.
-    const providerResult = await template.loadData(request, options);
-    const generatedAt = new Date();
-    const brand = getCompanyBranding(options.locale, options.showLogo);
-    const dict = getPdfDictionary(options.locale);
+    const startedMs = Date.now();
+    const run = async (): Promise<PdfGeneratedDocument> => {
+      try {
+        // Load data from SQLite first (short snapshot), then run PDF rendering outside DB lock.
+        const providerResult = await template.loadData(request, options);
+        const generatedAt = new Date();
+        const brand = getCompanyBranding(options.locale, options.showLogo);
+        const dict = getPdfDictionary(options.locale);
 
-    const documentDefinition = template.buildDocument(providerResult.data, {
-      options,
-      brand,
-      dict,
-      generatedAt,
-    });
+        const documentDefinition = template.buildDocument(providerResult.data, {
+          options,
+          brand,
+          dict,
+          generatedAt,
+        });
 
-    const buffer = await this.renderer.render({ documentDefinition });
-    const filename = buildPdfFilename(request.templateId, {
-      entityId: providerResult.filenameEntityId,
-      generatedAt,
-    });
+        const buffer = await this.renderer.render({ documentDefinition });
+        const filename = buildPdfFilename(request.templateId, {
+          entityId: providerResult.filenameEntityId,
+          generatedAt,
+        });
 
-    return {
-      buffer,
-      filename,
-      contentType: "application/pdf",
-      templateId: request.templateId,
-      byteLength: buffer.byteLength,
+        const durationMs = Date.now() - startedMs;
+        recordPdfOutcome({
+          ok: true,
+          templateId: request.templateId,
+          durationMs,
+          entityId: providerResult.filenameEntityId,
+        });
+        logger.info({
+          module: "pdf",
+          operation: `pdf.generate.${request.templateId}`,
+          status: "ok",
+          duration: durationMs,
+          entityId: providerResult.filenameEntityId,
+          meta: {
+            templateId: request.templateId,
+            locale: options.locale,
+            bytes: buffer.byteLength,
+          },
+        });
+
+        return {
+          buffer,
+          filename,
+          contentType: "application/pdf",
+          templateId: request.templateId,
+          byteLength: buffer.byteLength,
+        };
+      } catch (error) {
+        const durationMs = Date.now() - startedMs;
+        const code = error instanceof PdfError ? error.code : "pdf_render_failed";
+        recordPdfOutcome({
+          ok: false,
+          templateId: request.templateId,
+          durationMs,
+          errorCode: code,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        logger.error({
+          module: "pdf",
+          operation: `pdf.generate.${request.templateId}`,
+          status: "error",
+          duration: durationMs,
+          errorCode: code,
+          errorMessage: error instanceof Error ? error.message : "PDF generation failed",
+          meta: { templateId: request.templateId },
+        });
+        throw error;
+      }
     };
+
+    return trackActiveOperation(run());
   }
 }
 

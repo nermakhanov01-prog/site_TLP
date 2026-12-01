@@ -2,10 +2,8 @@ import { submitLead } from "@/lib/leads";
 import { isValidKzPhone, normalizePhoneKey } from "@/lib/phone";
 import { rateLimit } from "@/lib/rate-limit";
 import { site } from "@/lib/site";
-import { notifyTelegramOptional } from "@/lib/telegram";
+import { logSafeAIDiagnostic } from "../errors";
 import { defineTool } from "../registry";
-
-export { notifyTelegramOptional };
 
 type LeadToolArgs = {
   name?: string;
@@ -17,10 +15,10 @@ type LeadToolArgs = {
 export const leadTool = defineTool<LeadToolArgs>({
   name: "create_consultation_lead",
   description:
-    "Создаёт заявку на консультацию юриста (сохраняет в CRM и отправляет лид в Bitrix24). Вызывать ТОЛЬКО когда клиент сам сообщил имя и номер телефона.",
+    "Регистрирует заявку на консультацию юриста (надёжно сохраняет локально и ставит доставку в очередь интеграций). Вызывать ТОЛЬКО когда клиент сам сообщил имя и номер телефона.",
   promptHint: {
-    ru: "когда клиент сообщил своё имя и телефон для связи/консультации. Никогда не выдумывай имя или номер телефона и не вызывай повторно, если заявка уже создана в диалоге.",
-    kk: "клиент өз атын және нақты телефон нөмірін жазған кезде бірден өтінім жіберу үшін шақыр (деректерді ойдан шығарма).",
+    ru: "когда клиент сообщил своё имя и телефон для связи/консультации. Никогда не выдумывай имя или номер телефона и не вызывай повторно, если заявка уже принята в диалоге.",
+    kk: "клиент өз атын және нақты телефон нөмірін жазған кезде өтінімді тіркеу үшін шақыр (деректерді ойдан шығарма).",
   },
   maxCallsPerTurn: 1,
   parameters: {
@@ -33,7 +31,7 @@ export const leadTool = defineTool<LeadToolArgs>({
       phone: {
         type: "string",
         description:
-          "Казахстанский мобильный номер клиента (например +7 707 123 45 67 или 87071234567)",
+          "Казахстанский номер клиента — мобильный или городской (например +7 707 123 45 67 или +7 727 300 00 00)",
       },
       summary: {
         type: "string",
@@ -73,15 +71,23 @@ export const leadTool = defineTool<LeadToolArgs>({
           submitted: false,
           error: "invalid_kz_phone",
           instruction:
-            "Номер телефона некорректен (возможно, пропущена цифра). Попросите полный казахстанский мобильный номер в формате +7 7XX XXX XX XX.",
+            "Номер телефона некорректен (возможно, пропущена цифра). Попросите полный казахстанский номер в формате +7 7XX XXX XX XX (11 цифр, мобильный или городской).",
         },
       };
     }
 
     const phoneKey = normalizePhoneKey(phone);
-    // 5-minute idempotency window per session + phone prevents duplicate leads across chat turns
-    const timeBucket = Math.floor(Date.now() / (5 * 60_000));
-    const idempotencyKey = `ai-lead:${context.sessionId || "anon"}:${phoneKey}:${timeBucket}`;
+    // Idempotency key: uses stable turnId if no session, or session + phone + 5-min window
+    // (anchored to client turn timestamp when retried) to prevent duplicate leads on retries or repeats.
+    const rawAnchor = Number(context.metadata?.turnTimestampMs);
+    const anchorMs =
+      Number.isFinite(rawAnchor) && rawAnchor > 0 ? rawAnchor : Date.now();
+    const timeBucket = Math.floor(anchorMs / (5 * 60_000));
+    const idempotencyKey = context.sessionId
+      ? `ai-lead:${context.sessionId}:${phoneKey}:${timeBucket}`
+      : context.turnId
+        ? `ai-lead:turn:${context.turnId}:${phoneKey}`
+        : `ai-lead:anon:${phoneKey}:${timeBucket}`;
 
     if (context.sessionId) {
       const check = rateLimit(`ai-lead:${context.sessionId}`, 6, 60_000);
@@ -99,24 +105,52 @@ export const leadTool = defineTool<LeadToolArgs>({
     const answers: Record<string, string> = {};
     if (debtAmount) answers["Сумма долга"] = debtAmount;
 
-    const result = await submitLead({
-      name,
-      phone,
-      message: summary,
-      locale: context.locale,
-      source: `ai-chat (${context.channel})`,
-      answers: Object.keys(answers).length > 0 ? answers : undefined,
-      idempotencyKey,
-    });
+    let result: Awaited<ReturnType<typeof submitLead>>;
+    try {
+      result = await submitLead({
+        name,
+        phone,
+        message: summary,
+        locale: context.locale,
+        source: `ai-chat (${context.channel})`,
+        answers: Object.keys(answers).length > 0 ? answers : undefined,
+        idempotencyKey,
+      });
+    } catch (error) {
+      logSafeAIDiagnostic("tool:create_consultation_lead", error);
+      return {
+        data: {
+          submitted: false,
+          error: "storage_failed",
+          instruction: `Не удалось сохранить заявку в системе. НЕ сообщайте клиенту, что заявка принята — извинитесь, предложите повторить чуть позже или написать напрямую в WhatsApp (${site.whatsapp}) / позвонить ${site.phoneDisplay}.`,
+        },
+      };
+    }
+
+    if (!result?.lead?.id) {
+      return {
+        data: {
+          submitted: false,
+          error: "storage_unconfirmed",
+          instruction: `Сохранение заявки не подтверждено. НЕ сообщайте клиенту, что заявка принята — предложите связаться через WhatsApp (${site.whatsapp}) или по телефону ${site.phoneDisplay}.`,
+        },
+      };
+    }
+
+    const crmDelivered =
+      result.lead.delivery === "delivered" || result.lead.delivery === "bitrix";
 
     return {
       data: {
         submitted: true,
         leadId: result.lead.id,
-        deliveryMode: result.mode,
+        deliveryStatus: result.lead.delivery,
+        crmDelivered,
         alreadySubmitted: result.replayed,
         name: result.lead.name,
         phone: result.lead.phone,
+        instruction:
+          "Сообщите клиенту, что заявка принята и юрист свяжется с ним. Не утверждайте, что заявка уже доставлена во внешнюю CRM, пока crmDelivered !== true.",
       },
     };
   },

@@ -1,3 +1,4 @@
+import { AIAbortError, isAbortError, logSafeAIDiagnostic } from "../errors";
 import {
   MAX_DOCUMENT_BYTES,
   MAX_DOCUMENT_TEXT_CHARS,
@@ -56,28 +57,40 @@ export class DocumentExtractorRegistry {
     return this.list().flatMap((e) => e.mimeTypes);
   }
 
-  /** Extracts text from a document data URL. Never throws: failures are reported via `error`. */
+  /**
+   * Extracts text from a document data URL.
+   * Propagates `AIAbortError` on client abort; document format/parse failures are returned via `error`.
+   */
   async extract(
     attachment: Pick<AIAttachment, "data">,
-    maxChars = MAX_DOCUMENT_TEXT_CHARS
+    maxChars = MAX_DOCUMENT_TEXT_CHARS,
+    signal?: AbortSignal
   ): Promise<AIExtractedDocument> {
+    if (signal?.aborted) {
+      throw new AIAbortError();
+    }
     try {
       const buf = decodeDataUrl(attachment.data);
-      if (buf.length === 0) throw new DocumentError("corrupt");
+      if (buf.length === 0) throw new DocumentError("empty");
       if (buf.length > MAX_DOCUMENT_BYTES) throw new DocumentError("too_large");
 
       const extractor = this.list().find((e) => e.matches(buf));
       if (!extractor) throw new DocumentError("unsupported");
 
       return await withTimeout(
-        extractor.extract(buf, { maxChars }),
-        EXTRACT_TIMEOUT_MS
+        extractor.extract(buf, { maxChars, signal }),
+        EXTRACT_TIMEOUT_MS,
+        signal
       );
     } catch (error) {
+      if (isAbortError(error) || signal?.aborted) {
+        throw error instanceof AIAbortError ? error : new AIAbortError();
+      }
       const code: AIDocumentError =
         error instanceof DocumentError ? error.code : "corrupt";
       if (!(error instanceof DocumentError) && process.env.AI_DEBUG === "1") {
-        console.warn("[ai-core:documents]", error);
+        // Log only safe metadata — never document contents or filename PII
+        logSafeAIDiagnostic("documents", error, { code });
       }
       return { text: "", truncated: false, scanned: false, error: code };
     }
@@ -87,7 +100,13 @@ export class DocumentExtractorRegistry {
    * Runs extraction for every `document` attachment and returns a new attachment list.
    * Raw data is dropped after extraction, except for scanned PDFs (kept for native PDF vision input).
    */
-  async resolve(attachments: AIAttachment[]): Promise<AIAttachment[]> {
+  async resolve(
+    attachments: AIAttachment[],
+    signal?: AbortSignal
+  ): Promise<AIAttachment[]> {
+    if (signal?.aborted) {
+      throw new AIAbortError();
+    }
     const documentCount = attachments.filter((a) => a.kind === "document").length;
     if (documentCount === 0) return attachments;
 
@@ -98,10 +117,11 @@ export class DocumentExtractorRegistry {
 
     return Promise.all(
       attachments.map(async (attachment): Promise<AIAttachment> => {
+        if (signal?.aborted) throw new AIAbortError();
         if (attachment.kind !== "document" || attachment.extracted) {
           return attachment;
         }
-        const extracted = await this.extract(attachment, perDocLimit);
+        const extracted = await this.extract(attachment, perDocLimit, signal);
         const keepRaw =
           extracted.scanned && /^data:application\/pdf;/i.test(attachment.data);
         return {

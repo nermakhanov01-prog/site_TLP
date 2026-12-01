@@ -7,6 +7,7 @@ export type InvoiceErrorCode =
   | "not_found"
   | "conflict"
   | "rate_limited"
+  | "busy"
   | "module_not_migrated"
   | "company_incomplete"
   | "limit_exceeded"

@@ -74,17 +74,39 @@ describe("createOrder", () => {
     assert.equal(order.status, "new");
   });
 
-  it("clamps quantities and merges duplicate lines", async () => {
-    const order = await m.orders.createOrder({
+  it("merges valid duplicate lines and rejects invalid or over-limit quantities without silent clamping", async () => {
+    const merged = await m.orders.createOrder({
       ...customer,
       items: [
-        { productId: "a", qty: 1000 },
-        { productId: "b", qty: -5 },
-        { productId: "b", qty: Number.NaN },
+        { productId: "a", qty: 2 },
+        { productId: "a", qty: 3 },
+        { productId: "b", qty: 4 },
       ],
     });
-    const qty = Object.fromEntries(order.items.map((i) => [i.productId, i.qty]));
-    assert.deepEqual(qty, { a: 20, b: 2 });
+    const qty = Object.fromEntries(merged.items.map((i) => [i.productId, i.qty]));
+    assert.deepEqual(qty, { a: 5, b: 4 });
+    assert.equal(merged.total, 600_000);
+
+    await expectError(
+      m.orders.createOrder({ ...customer, items: [{ productId: "a", qty: 1000 }] }),
+      "qty_limit_exceeded"
+    );
+    await expectError(
+      m.orders.createOrder({
+        ...customer,
+        items: [
+          { productId: "a", qty: 15 },
+          { productId: "a", qty: 6 },
+        ],
+      }),
+      "qty_limit_exceeded"
+    );
+    for (const badQty of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expectError(
+        m.orders.createOrder({ ...customer, items: [{ productId: "b", qty: badQty }] }),
+        "invalid_qty"
+      );
+    }
   });
 
   it("rejects inactive and unknown products", async () => {

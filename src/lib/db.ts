@@ -5,6 +5,12 @@ import {
   importLegacyJsonInTx,
   type LegacyMigrationReport,
 } from "@/lib/legacy-migration";
+import { CORE_SCHEMA_SQL } from "../../scripts/lib/core-schema.mjs";
+import {
+  INTEGRATIONS_OUTBOX_MIGRATION_ID,
+  INTEGRATIONS_OUTBOX_SCHEMA_SQL,
+  INTEGRATIONS_OUTBOX_TABLES,
+} from "../../scripts/lib/integrations-schema.mjs";
 
 const globalSqlite = globalThis as unknown as {
   __turanSqliteDbs?: Map<string, Database.Database>;
@@ -19,110 +25,6 @@ const dbPool =
 const initializedPaths =
   globalSqlite.__turanSqliteInitialized ??
   (globalSqlite.__turanSqliteInitialized = new Set<string>());
-
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS schema_migrations (
-  id TEXT PRIMARY KEY,
-  applied_at TEXT NOT NULL,
-  details_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS products (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  description TEXT NOT NULL,
-  price REAL NOT NULL CHECK (price >= 0),
-  currency TEXT NOT NULL DEFAULT '₸',
-  type TEXT NOT NULL DEFAULT 'service' CHECK (type IN ('service', 'product')),
-  image TEXT NOT NULL DEFAULT '',
-  cover TEXT NOT NULL DEFAULT '',
-  format TEXT NOT NULL DEFAULT '',
-  duration TEXT NOT NULL DEFAULT '',
-  includes_json TEXT NOT NULL DEFAULT '[]',
-  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_products_active_created
-  ON products(active, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS clients (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  phone_key TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  deleted_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_clients_deleted_updated
-  ON clients(deleted_at, updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS orders (
-  id TEXT PRIMARY KEY,
-  customer_name TEXT NOT NULL,
-  customer_phone TEXT NOT NULL,
-  customer_phone_key TEXT NOT NULL,
-  total REAL NOT NULL CHECK (total >= 0),
-  currency TEXT NOT NULL DEFAULT '₸',
-  channel TEXT NOT NULL DEFAULT 'whatsapp' CHECK (channel IN ('whatsapp', 'telegram')),
-  status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'processing', 'done', 'cancelled')),
-  idempotency_key TEXT,
-  telegram_notified_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency
-  ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_orders_created_at
-  ON orders(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_orders_phone_key
-  ON orders(customer_phone_key);
-
-CREATE TABLE IF NOT EXISTS order_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  product_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  price REAL NOT NULL CHECK (price >= 0),
-  currency TEXT NOT NULL DEFAULT '₸',
-  qty INTEGER NOT NULL CHECK (qty >= 1)
-);
-CREATE INDEX IF NOT EXISTS idx_order_items_order_id
-  ON order_items(order_id);
-
-CREATE TABLE IF NOT EXISTS leads (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  phone_key TEXT NOT NULL,
-  message TEXT,
-  locale TEXT NOT NULL DEFAULT 'ru',
-  source TEXT NOT NULL DEFAULT 'website',
-  answers_json TEXT,
-  status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'contacted', 'done')),
-  delivery TEXT NOT NULL DEFAULT 'local_only' CHECK (delivery IN ('pending', 'bitrix', 'local_only', 'bitrix_failed')),
-  delivery_error TEXT,
-  telegram_notified_at TEXT,
-  idempotency_key TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_idempotency
-  ON leads(idempotency_key) WHERE idempotency_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_leads_created_at
-  ON leads(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_leads_phone_key
-  ON leads(phone_key);
-
-CREATE TABLE IF NOT EXISTS rate_limits (
-  key TEXT PRIMARY KEY,
-  count INTEGER NOT NULL CHECK (count >= 0),
-  reset_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_rate_limits_reset_at
-  ON rate_limits(reset_at);
-`;
 
 export function resolveDbPath(): string {
   const custom = process.env.DATABASE_PATH?.trim();
@@ -154,7 +56,7 @@ function isBusyError(error: unknown): boolean {
   return code === "SQLITE_BUSY" || code === "SQLITE_BUSY_SNAPSHOT";
 }
 
-function initializeSchemaAndSeed(db: Database.Database, resolvedPath: string) {
+function initializeSchema(db: Database.Database) {
   let attempt = 0;
   while (true) {
     try {
@@ -165,8 +67,31 @@ function initializeSchemaAndSeed(db: Database.Database, resolvedPath: string) {
       db.pragma("temp_store = MEMORY");
 
       const bootstrap = db.transaction(() => {
-        db.exec(SCHEMA_SQL);
-        importLegacyJsonInTx(db, path.dirname(resolvedPath));
+        const hadExistingLeads = Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leads'"
+            )
+            .get()
+        );
+        db.exec(CORE_SCHEMA_SQL);
+        // Only bootstrap outbox tables automatically on brand-new DBs;
+        // existing DBs upgrade explicitly via `scripts/migrate-integrations.mjs --apply`.
+        // Legacy JSON files are NEVER imported implicitly during runtime startup;
+        // use the explicit controlled procedure (`npm run db:import-legacy` or `runLegacyJsonMigration`).
+        if (!hadExistingLeads) {
+          db.exec(INTEGRATIONS_OUTBOX_SCHEMA_SQL);
+          db.prepare(
+            "INSERT OR IGNORE INTO schema_migrations (id, applied_at, details_json) VALUES (?, ?, ?)"
+          ).run(
+            INTEGRATIONS_OUTBOX_MIGRATION_ID,
+            new Date().toISOString(),
+            JSON.stringify({
+              tables: INTEGRATIONS_OUTBOX_TABLES,
+              source: "fresh_db_bootstrap",
+            })
+          );
+        }
       });
       bootstrap.immediate();
       return;
@@ -210,7 +135,7 @@ export function getDb(customPath?: string): Database.Database {
   }
 
   if (!initializedPaths.has(resolved)) {
-    initializeSchemaAndSeed(db, resolved);
+    initializeSchema(db);
     initializedPaths.add(resolved);
   }
 
@@ -242,11 +167,26 @@ export function withImmediateTransaction<T>(
   }
 }
 
+/**
+ * Explicit controlled procedure for importing legacy `data/*.json` files.
+ * Blocked in `NODE_ENV=production` unless explicitly confirmed.
+ */
 export function runLegacyJsonMigration(options?: {
   dbPath?: string;
   jsonDir?: string;
   force?: boolean;
+  confirmProduction?: boolean;
 }): LegacyMigrationReport {
+  if (
+    process.env.NODE_ENV === "production" &&
+    !options?.confirmProduction &&
+    process.env.LEGACY_JSON_IMPORT_CONFIRM_PRODUCTION !== "yes"
+  ) {
+    throw new Error(
+      "legacy_json_import_blocked_in_production: set LEGACY_JSON_IMPORT_CONFIRM_PRODUCTION=yes or pass confirmProduction: true"
+    );
+  }
+
   const resolved = path.resolve(options?.dbPath || resolveDbPath());
   const jsonDir = options?.jsonDir
     ? path.resolve(options.jsonDir)

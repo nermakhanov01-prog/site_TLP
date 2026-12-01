@@ -78,7 +78,9 @@ export function PdfDialog({
 
   const {
     loading,
+    printing,
     error,
+    printFeedback,
     artifact,
     ensurePdf,
     download,
@@ -520,6 +522,39 @@ export function PdfDialog({
                 {error}
               </p>
             )}
+
+            {printFeedback && (
+              <div
+                role={printFeedback.status === "dialog_opened" ? "status" : "alert"}
+                className={`border px-3 py-2.5 text-xs leading-relaxed ${
+                  printFeedback.status === "dialog_opened"
+                    ? "border-sky-200 bg-sky-50 text-sky-900"
+                    : "border-amber-300 bg-amber-50 text-amber-950"
+                }`}
+              >
+                <p>{printFeedback.message}</p>
+                {printFeedback.status !== "dialog_opened" &&
+                  printFeedback.fallbackUrl && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <a
+                        href={printFeedback.fallbackUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="border border-amber-400 bg-white px-2.5 py-1 text-xs font-medium text-navy hover:border-navy"
+                      >
+                        {ui.openNewTabButton}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void download(requestPayload)}
+                        className="bg-navy px-2.5 py-1 text-xs text-white"
+                      >
+                        {ui.downloadButton}
+                      </button>
+                    </div>
+                  )}
+              </div>
+            )}
           </div>
 
           {/* Preview Column */}
@@ -560,10 +595,10 @@ export function PdfDialog({
             <Button
               type="button"
               variant="outline"
-              disabled={loading}
+              disabled={loading || printing}
               onClick={() => void print(requestPayload)}
             >
-              {ui.printButton}
+              {printing ? ui.generating : ui.printButton}
             </Button>
 
             {shareSupported && (

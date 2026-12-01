@@ -1,5 +1,6 @@
 import type { MetadataRoute } from "next";
-import { getActiveProducts } from "@/lib/products";
+import { logger } from "@/lib/observability/logger";
+import { getActiveProducts, type Product } from "@/lib/products";
 import { locales, site } from "@/lib/site";
 
 const paths = ["", "/shop", "/cart", "/services", "/about", "/quiz", "/contacts"];
@@ -8,7 +9,18 @@ export const dynamic = "force-dynamic";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const entries: MetadataRoute.Sitemap = [];
-  const products = await getActiveProducts();
+  let products: Product[] = [];
+  try {
+    products = await getActiveProducts();
+  } catch (error) {
+    logger.warn({
+      module: "ssr",
+      operation: "sitemap:load_products",
+      status: "degraded",
+      errorCode: "db_unavailable",
+      errorMessage: error instanceof Error ? error.name : "db_error",
+    });
+  }
 
   for (const locale of locales) {
     for (const path of paths) {

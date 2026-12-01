@@ -148,7 +148,7 @@ const RU_CURRENCIES: Record<InvoiceCurrency, CurrencyNames> = {
 const KK_CURRENCIES: Record<InvoiceCurrency, CurrencyNames> = {
   KZT: { major: () => "теңге", minor: () => "тиын", majorFeminine: false },
   USD: { major: () => "АҚШ доллары", minor: () => "цент", majorFeminine: false },
-  RUB: { major: () => "рубль", minor: () => "тиын", majorFeminine: false },
+  RUB: { major: () => "рубль", minor: () => "копейка", majorFeminine: false },
 };
 
 function capitalizeFirst(text: string): string {

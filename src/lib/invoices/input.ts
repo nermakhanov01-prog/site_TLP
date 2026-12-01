@@ -1,4 +1,5 @@
 import { isValidIdempotencyKey } from "@/lib/id";
+import { getBusinessPhoneErrorMessage } from "@/lib/phone";
 import { InvoiceError } from "./errors";
 import {
   isInvoiceCurrency,
@@ -10,6 +11,7 @@ import {
 } from "./money";
 import { safeText } from "./text";
 import {
+  MAX_ADJUSTMENT_REASON_CHARS,
   MAX_CANCEL_REASON_CHARS,
   MAX_INVOICE_ITEMS,
   MAX_ITEM_DESCRIPTION_CHARS,
@@ -21,6 +23,7 @@ import {
   MAX_PURPOSE_CHARS,
   MAX_TERMS_CHARS,
   type InvoiceDraftInput,
+  type PaymentAdjustmentKind,
   type PaymentMethod,
 } from "./types";
 import {
@@ -117,7 +120,9 @@ export function parseDraftInput(raw: unknown): InvoiceDraftInput {
   const email = safeText(raw.customer.email, "customer.email", 254);
   if (email && !validateEmail(email)) bad("customer.email", "Некорректный e-mail покупателя");
   const phone = safeText(raw.customer.phone, "customer.phone", 40);
-  if (phone && !validatePhoneLoose(phone)) bad("customer.phone", "Некорректный телефон покупателя");
+  if (phone && !validatePhoneLoose(phone)) {
+    bad("customer.phone", getBusinessPhoneErrorMessage("ru"));
+  }
 
   let dueDate: string | null = null;
   if (raw.dueDate !== undefined && raw.dueDate !== null && raw.dueDate !== "") {
@@ -268,8 +273,61 @@ export function parseCancelInput(raw: unknown): { reason: string } {
   if (!isPlain(raw)) {
     throw new InvoiceError("invalid_request", 400, "Некорректное тело запроса");
   }
-  assertKeys(raw, ["reason"], "аннулировании");
+  assertKeys(raw, ["reason", "ifUpdatedAt"], "аннулировании");
   return {
     reason: safeText(raw.reason, "reason", MAX_CANCEL_REASON_CHARS, { required: true }),
+  };
+}
+
+export type PaymentAdjustmentInput = {
+  originalPaymentId: string;
+  kind: PaymentAdjustmentKind;
+  amountMinor: number;
+  adjustedAt: string;
+  reason: string;
+  idempotencyKey?: string;
+};
+
+export function parsePaymentAdjustmentInput(raw: unknown): PaymentAdjustmentInput {
+  if (!isPlain(raw)) {
+    throw new InvoiceError("invalid_request", 400, "Некорректное тело запроса");
+  }
+  assertKeys(
+    raw,
+    [
+      "originalPaymentId",
+      "kind",
+      "amountMinor",
+      "adjustedAt",
+      "reason",
+      "idempotencyKey",
+      "ifUpdatedAt",
+    ],
+    "возврате/сторнировании"
+  );
+  const originalPaymentId = parseEntityId(raw.originalPaymentId, "originalPaymentId");
+  const kind = raw.kind;
+  if (kind !== "refund" && kind !== "storno") {
+    bad("kind", "Тип корректировки: refund (возврат) или storno (сторнирование)");
+  }
+  const amountMinor = safeInt(raw.amountMinor, "amountMinor", 1, MAX_UNIT_PRICE_MINOR);
+  if (typeof raw.adjustedAt !== "string" || !validateIsoDate(raw.adjustedAt)) {
+    bad("adjustedAt", "Дата корректировки должна быть в формате ГГГГ-ММ-ДД");
+  }
+  const reason = safeText(raw.reason, "reason", MAX_ADJUSTMENT_REASON_CHARS, {
+    required: true,
+  });
+  const idempotencyKey =
+    raw.idempotencyKey !== undefined && raw.idempotencyKey !== null
+      ? parseIdempotencyKey(raw.idempotencyKey)
+      : undefined;
+
+  return {
+    originalPaymentId,
+    kind,
+    amountMinor,
+    adjustedAt: raw.adjustedAt,
+    reason,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
   };
 }

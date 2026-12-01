@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { InvoiceError } from "@/lib/invoices/errors";
-import { jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
+import { extractIfUpdatedAt, jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
 import {
   parseEntityId,
   parseIdempotencyKey,
@@ -19,7 +19,9 @@ export async function GET(request: NextRequest, { params }: Ctx) {
     const invoice = requireInvoice(id);
     return jsonOk({
       payments: invoice.payments,
+      adjustments: invoice.adjustments,
       paidMinor: invoice.paidMinor,
+      adjustedMinor: invoice.adjustedMinor,
       remainingMinor: invoice.remainingMinor,
     });
   });
@@ -31,11 +33,12 @@ export async function POST(request: NextRequest, { params }: Ctx) {
     { kind: "write", mutation: true, body: true },
     async ({ body }) => {
       const id = parseEntityId((await params).id, "id");
+      const { ifUpdatedAt, payload } = extractIfUpdatedAt(request, body);
       const headerRaw = request.headers.get("idempotency-key");
       const headerKey =
         headerRaw !== null ? parseIdempotencyKey(headerRaw) : undefined;
 
-      const parsed = parsePaymentInput(body);
+      const parsed = parsePaymentInput(payload);
       if (
         headerKey &&
         parsed.idempotencyKey &&
@@ -50,10 +53,14 @@ export async function POST(request: NextRequest, { params }: Ctx) {
       }
 
       const idempotencyKey = headerKey ?? parsed.idempotencyKey;
-      const result = recordPayment(id, {
-        ...parsed,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-      });
+      const result = recordPayment(
+        id,
+        {
+          ...parsed,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        },
+        { ifUpdatedAt }
+      );
       return jsonOk(
         { invoice: result.invoice, replayed: result.replayed },
         result.replayed ? 200 : 201

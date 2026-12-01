@@ -1,3 +1,7 @@
+import { getRequestContext } from "@/lib/observability/context";
+import { logger } from "@/lib/observability/logger";
+import { recordOpenAiCallOutcome } from "@/lib/observability/metrics";
+import { AIAbortError, AIProviderError, isAbortError } from "../errors";
 import type {
   AIMessage,
   AIProvider,
@@ -15,20 +19,20 @@ export type OpenAIProviderOptions = {
 };
 
 type OpenAIToolCallWire = {
-  id?: string;
-  type?: string;
+  id?: unknown;
+  type?: unknown;
   function?: {
-    name?: string;
-    arguments?: string;
+    name?: unknown;
+    arguments?: unknown;
   };
 };
 
 type OpenAIChatResponse = {
-  model?: string;
+  model?: unknown;
   choices?: Array<{
     message?: {
-      content?: string | null;
-      tool_calls?: OpenAIToolCallWire[];
+      content?: unknown;
+      tool_calls?: unknown;
     };
   }>;
 };
@@ -112,6 +116,85 @@ function resolveReasoningEffort(model: string): string | undefined {
   return undefined;
 }
 
+function parseRetryAfterSec(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.min(300, Math.ceil(asNum));
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const delta = Math.ceil((parsedDate - Date.now()) / 1000);
+    if (delta > 0) return Math.min(300, delta);
+  }
+  return undefined;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new AIAbortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AIAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function classifyHttpError(
+  provider: string,
+  status: number,
+  errBody: string,
+  retryAfterSec?: number
+): AIProviderError {
+  if (status === 429) {
+    if (/insufficient_quota|billing_hard_limit/i.test(errBody)) {
+      return new AIProviderError("budget_exceeded", {
+        provider,
+        status,
+        retryable: false,
+        message: "openai_quota_exceeded",
+      });
+    }
+    return new AIProviderError("provider_rate_limited", {
+      provider,
+      status,
+      retryable: true,
+      retryAfterSec,
+      message: "openai_rate_limited",
+    });
+  }
+  if (status === 401 || status === 403) {
+    return new AIProviderError("api_key_missing", {
+      provider,
+      status,
+      retryable: false,
+      message: `openai_auth_${status}`,
+    });
+  }
+  if (status >= 500) {
+    return new AIProviderError("provider_error", {
+      provider,
+      status,
+      retryable: true,
+      message: `openai_http_${status}`,
+    });
+  }
+  return new AIProviderError("provider_error", {
+    provider,
+    status,
+    retryable: false,
+    message: `openai_http_${status}`,
+  });
+}
+
 export class OpenAIProvider implements AIProvider {
   readonly name = "openai";
   private readonly options: OpenAIProviderOptions;
@@ -147,9 +230,17 @@ export class OpenAIProvider implements AIProvider {
   async generate(
     input: AIProviderGenerateInput
   ): Promise<AIProviderGenerateOutput> {
+    if (input.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
     const apiKey = this.resolveApiKey();
     if (!apiKey) {
-      throw new Error("openai_api_key_missing");
+      throw new AIProviderError("api_key_missing", {
+        provider: this.name,
+        retryable: false,
+        message: "openai_api_key_missing",
+      });
     }
 
     const model = this.resolveModel();
@@ -191,40 +282,68 @@ export class OpenAIProvider implements AIProvider {
     const remaining = input.deadline
       ? input.deadline - Date.now()
       : baseTimeout;
-    // Too little time left for a useful answer: let the rule-based fallback reply.
-    if (remaining < 3_000) throw new Error("openai_deadline_exceeded");
-    if (input.signal?.aborted) throw new Error("openai_client_aborted");
+    if (remaining < 3_000) {
+      throw new AIProviderError("provider_timeout", {
+        provider: this.name,
+        retryable: true,
+        message: "openai_deadline_exceeded",
+      });
+    }
 
+    const effectiveTimeout = Math.min(baseTimeout, remaining);
     const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      Math.min(baseTimeout, remaining)
-    );
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
     const signal = input.signal
       ? AbortSignal.any([controller.signal, input.signal])
       : controller.signal;
     const startedAt = Date.now();
 
-    try {
-      const send = () =>
-        fetch(`${baseUrl}/chat/completions`, {
+    const send = async () => {
+      if (input.signal?.aborted) throw new AIAbortError();
+      const trace = getRequestContext();
+      try {
+        return await fetch(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
+            ...(trace?.requestId ? { "X-Client-Request-Id": trace.requestId } : {}),
           },
           body: JSON.stringify(payload),
           signal,
         });
+      } catch (error) {
+        if (input.signal?.aborted) {
+          throw new AIAbortError();
+        }
+        if (controller.signal.aborted || isAbortError(error)) {
+          throw new AIProviderError("provider_timeout", {
+            provider: this.name,
+            retryable: true,
+            message: "openai_request_timeout",
+          });
+        }
+        throw new AIProviderError("provider_error", {
+          provider: this.name,
+          retryable: true,
+          message: "openai_network_error",
+        });
+      }
+    };
 
+    try {
       let response = await send();
 
       if (!response.ok) {
-        const errBody = await response.text();
-        const transient =
-          response.status === 429 || response.status >= 500;
-        // Safety net for models that dislike our reasoning_effort: retry once without it
-        // instead of dropping the whole conversation to the rule-based fallback.
+        const errBody = await response.text().catch(() => "");
+        const retryAfterSec = parseRetryAfterSec(
+          response.headers.get("retry-after")
+        );
+        const transient = response.status === 429 || response.status >= 500;
+        const quotaExhausted =
+          response.status === 429 &&
+          /insufficient_quota|billing_hard_limit/i.test(errBody);
+
         if (
           response.status === 400 &&
           "reasoning_effort" in payload &&
@@ -232,53 +351,161 @@ export class OpenAIProvider implements AIProvider {
         ) {
           delete payload.reasoning_effort;
           response = await send();
-        } else if (
-          transient &&
-          // `insufficient_quota` is also a 429, but retrying it never helps.
-          !/insufficient_quota/i.test(errBody) &&
-          Math.min(baseTimeout, remaining) - (Date.now() - startedAt) > 8_000
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, 700));
-          response = await send();
+        } else if (transient && !quotaExhausted) {
+          const retryDelayMs =
+            response.status === 429 && retryAfterSec && retryAfterSec <= 3
+              ? retryAfterSec * 1000
+              : 700;
+          const timeLeftMs = effectiveTimeout - (Date.now() - startedAt);
+          if (timeLeftMs > retryDelayMs + 7_000) {
+            await abortableSleep(retryDelayMs, signal);
+            response = await send();
+          } else {
+            throw classifyHttpError(
+              this.name,
+              response.status,
+              errBody,
+              retryAfterSec
+            );
+          }
         } else {
-          throw new Error(
-            `OpenAI HTTP ${response.status}: ${errBody.slice(0, 300)}`
+          throw classifyHttpError(
+            this.name,
+            response.status,
+            errBody,
+            retryAfterSec
           );
         }
       }
 
       if (!response.ok) {
-        const errBody = await response.text();
-        throw new Error(`OpenAI HTTP ${response.status}: ${errBody.slice(0, 300)}`);
+        const errBody = await response.text().catch(() => "");
+        const retryAfterSec = parseRetryAfterSec(
+          response.headers.get("retry-after")
+        );
+        throw classifyHttpError(
+          this.name,
+          response.status,
+          errBody,
+          retryAfterSec
+        );
       }
 
-      const data = (await response.json()) as OpenAIChatResponse;
-      const choice = data.choices?.[0]?.message;
-      const content =
-        typeof choice?.content === "string" ? choice.content.trim() : null;
+      let rawData: unknown;
+      try {
+        rawData = await response.json();
+      } catch {
+        throw new AIProviderError("invalid_provider_response", {
+          provider: this.name,
+          retryable: true,
+          message: "openai_invalid_json",
+        });
+      }
 
-      const toolCalls: AIToolCall[] = (choice?.tool_calls ?? [])
+      if (
+        !rawData ||
+        typeof rawData !== "object" ||
+        !Array.isArray((rawData as OpenAIChatResponse).choices) ||
+        (rawData as OpenAIChatResponse).choices!.length === 0
+      ) {
+        throw new AIProviderError("invalid_provider_response", {
+          provider: this.name,
+          retryable: true,
+          message: "openai_missing_choices",
+        });
+      }
+
+      const data = rawData as OpenAIChatResponse;
+      const choice = data.choices?.[0]?.message;
+      if (!choice || typeof choice !== "object") {
+        throw new AIProviderError("invalid_provider_response", {
+          provider: this.name,
+          retryable: true,
+          message: "openai_missing_message",
+        });
+      }
+
+      const content =
+        typeof choice.content === "string" ? choice.content.trim() : null;
+
+      const rawToolCalls = Array.isArray(choice.tool_calls)
+        ? (choice.tool_calls as OpenAIToolCallWire[])
+        : [];
+      const toolCalls: AIToolCall[] = rawToolCalls
         .map((tc, index): AIToolCall | null => {
-          const fnName = tc.function?.name?.trim();
+          const fnName =
+            typeof tc?.function?.name === "string"
+              ? tc.function.name.trim()
+              : "";
           if (!fnName) return null;
+          const args =
+            typeof tc.function?.arguments === "string"
+              ? tc.function.arguments
+              : "{}";
           return {
-            id: tc.id || `call_${Date.now()}_${index}`,
+            id:
+              typeof tc.id === "string" && tc.id.trim()
+                ? tc.id.trim()
+                : `call_${Date.now()}_${index}`,
             name: fnName,
-            arguments: tc.function?.arguments || "{}",
+            arguments: args,
           };
         })
         .filter((tc): tc is AIToolCall => Boolean(tc));
 
       if (!content && toolCalls.length === 0) {
-        throw new Error("openai_empty_response");
+        throw new AIProviderError("invalid_provider_response", {
+          provider: this.name,
+          retryable: true,
+          message: "openai_empty_response",
+        });
       }
+
+      const resolvedModel =
+        typeof data.model === "string" && data.model ? data.model : model;
+      const durationMs = Date.now() - startedAt;
+      recordOpenAiCallOutcome({
+        ok: true,
+        model: resolvedModel,
+        durationMs,
+      });
+      logger.info({
+        module: "ai",
+        operation: "openai.chat",
+        status: "ok",
+        duration: durationMs,
+        meta: { model: resolvedModel, toolCalls: toolCalls.length },
+      });
 
       return {
         content,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
         provider: this.name,
-        model: data.model || model,
+        model: resolvedModel,
       };
+    } catch (error) {
+      if (!(error instanceof AIAbortError)) {
+        const durationMs = Date.now() - startedAt;
+        const code =
+          error instanceof AIProviderError ? error.code : "openai_error";
+        recordOpenAiCallOutcome({
+          ok: false,
+          model,
+          durationMs,
+          errorCode: code,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        logger.warn({
+          module: "ai",
+          operation: "openai.chat",
+          status: "error",
+          duration: durationMs,
+          errorCode: code,
+          errorMessage: error instanceof Error ? error.message : "OpenAI call failed",
+          meta: { model },
+        });
+      }
+      throw error;
     } finally {
       clearTimeout(timeout);
     }

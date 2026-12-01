@@ -1,6 +1,12 @@
 import type Database from "better-sqlite3";
-import { convertCurrency, normalizeCurrencyCode } from "@/lib/currency";
+import {
+  currencySymbol,
+  normalizeCurrencyCode,
+  type CurrencyBucketTotal,
+  type DisplayCurrency,
+} from "@/lib/currency";
 import { getDb, nextMonotonicIso, withImmediateTransaction } from "@/lib/db";
+import { majorToMinor, MINOR_FACTOR } from "@/lib/invoices/money";
 import { isValidKzPhone, normalizePhoneKey } from "@/lib/phone";
 
 export type Client = {
@@ -18,6 +24,9 @@ export type ClientWithStats = Client & {
   ordersCount: number;
   totalSpent: number;
   currency: string;
+  /** Separate exact totals per currency (never sums mixed currencies with fake FX rates) */
+  spentByCurrency: CurrencyBucketTotal[];
+  mixedCurrency: boolean;
   lastOrderAt: string | null;
 };
 
@@ -40,8 +49,6 @@ type OrderStatsRow = {
   currency: string;
   created_at: string;
 };
-
-export { normalizePhoneKey, isValidKzPhone };
 
 function isStoredPhoneKey(key: string): boolean {
   return /^7\d{10}$/.test(key);
@@ -129,13 +136,12 @@ function mergeOrdersIntoClientMap(
 }
 
 function buildStats(clients: Client[], orders: OrderStatsRow[]): ClientWithStats[] {
+  const CURRENCY_ORDER: DisplayCurrency[] = ["KZT", "USD", "RUB"];
   const byPhone = new Map<
     string,
     {
       count: number;
-      total: number;
-      currency: string;
-      mixedCurrency: boolean;
+      minorByCurrency: Map<DisplayCurrency, bigint>;
       lastAt: string;
     }
   >();
@@ -144,47 +150,60 @@ function buildStats(clients: Client[], orders: OrderStatsRow[]): ClientWithStats
     const key = resolveOrderPhoneKey(order);
     if (!isStoredPhoneKey(key)) continue;
 
+    const code = normalizeCurrencyCode(order.currency);
+    const amountMinor = BigInt(
+      majorToMinor(Number.isFinite(order.total) && order.total >= 0 ? order.total : 0)
+    );
+
     const prev = byPhone.get(key);
     if (!prev) {
+      const map = new Map<DisplayCurrency, bigint>([[code, amountMinor]]);
       byPhone.set(key, {
         count: 1,
-        total: order.total,
-        currency: order.currency || "₸",
-        mixedCurrency: false,
+        minorByCurrency: map,
         lastAt: order.created_at,
       });
       continue;
     }
 
-    const prevCode = normalizeCurrencyCode(prev.currency);
-    const nextCode = normalizeCurrencyCode(order.currency);
-    const sameCurrency = !prev.mixedCurrency && prevCode === nextCode;
-
-    const nextTotal = sameCurrency
-      ? prev.total + order.total
-      : convertCurrency(prev.total, prevCode, "KZT") +
-        convertCurrency(order.total, nextCode, "KZT");
-
-    byPhone.set(key, {
-      count: prev.count + 1,
-      total: Math.round(nextTotal),
-      currency: sameCurrency ? prev.currency : "₸",
-      mixedCurrency: !sameCurrency,
-      lastAt:
-        new Date(order.created_at).getTime() > new Date(prev.lastAt).getTime()
-          ? order.created_at
-          : prev.lastAt,
-    });
+    prev.count += 1;
+    prev.minorByCurrency.set(
+      code,
+      (prev.minorByCurrency.get(code) ?? BigInt(0)) + amountMinor
+    );
+    if (
+      new Date(order.created_at).getTime() > new Date(prev.lastAt).getTime()
+    ) {
+      prev.lastAt = order.created_at;
+    }
   }
 
   return clients
     .map((client) => {
       const stats = byPhone.get(client.phoneKey);
+      const spentByCurrency: CurrencyBucketTotal[] = [];
+      if (stats) {
+        for (const code of CURRENCY_ORDER) {
+          const minorBig = stats.minorByCurrency.get(code);
+          if (minorBig === undefined) continue;
+          const totalMinor = Number(minorBig);
+          spentByCurrency.push({
+            currency: code,
+            symbol: currencySymbol(code),
+            totalMinor,
+            total: totalMinor / MINOR_FACTOR,
+          });
+        }
+      }
+      const mixedCurrency = spentByCurrency.length > 1;
+      const single = spentByCurrency.length === 1 ? spentByCurrency[0] : null;
       return {
         ...client,
         ordersCount: stats?.count || 0,
-        totalSpent: stats?.total || 0,
-        currency: stats?.currency || "₸",
+        totalSpent: single ? single.total : 0,
+        currency: single ? single.symbol : mixedCurrency ? "" : "₸",
+        spentByCurrency,
+        mixedCurrency,
         lastOrderAt: stats?.lastAt || null,
       };
     })
@@ -193,20 +212,6 @@ function buildStats(clients: Client[], orders: OrderStatsRow[]): ClientWithStats
       const bTime = b.lastOrderAt || b.updatedAt;
       return new Date(bTime).getTime() - new Date(aTime).getTime();
     });
-}
-
-export async function getClients(includeDeleted = false): Promise<Client[]> {
-  const db = getDb();
-  const rows = (
-    includeDeleted
-      ? db.prepare("SELECT * FROM clients ORDER BY updated_at DESC").all()
-      : db
-          .prepare(
-            "SELECT * FROM clients WHERE deleted_at IS NULL ORDER BY updated_at DESC"
-          )
-          .all()
-  ) as ClientRow[];
-  return rows.map(rowToClient);
 }
 
 /**
@@ -307,55 +312,6 @@ export function upsertClientInTx(
   ).run(updated.name, updated.phone, updated.updatedAt, phoneKey);
 
   return updated;
-}
-
-export async function upsertClient(input: {
-  name: string;
-  phone: string;
-  at?: string;
-}): Promise<Client> {
-  return withImmediateTransaction((db) => upsertClientInTx(db, input));
-}
-
-export async function syncClientsFromOrders() {
-  withImmediateTransaction((db) => {
-    const existingRows = db
-      .prepare("SELECT * FROM clients")
-      .all() as ClientRow[];
-    const orderRows = db
-      .prepare(
-        "SELECT id, customer_name, customer_phone, customer_phone_key, total, currency, created_at FROM orders"
-      )
-      .all() as OrderStatsRow[];
-
-    const merged = mergeOrdersIntoClientMap(
-      existingRows.map(rowToClient),
-      orderRows
-    );
-
-    const upsertStmt = db.prepare(`
-      INSERT INTO clients (
-        id, name, phone, phone_key, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(phone_key) DO UPDATE SET
-        name = excluded.name,
-        phone = excluded.phone,
-        updated_at = excluded.updated_at,
-        deleted_at = excluded.deleted_at
-    `);
-
-    for (const c of merged.values()) {
-      upsertStmt.run(
-        c.id,
-        c.name,
-        c.phone,
-        c.phoneKey,
-        c.createdAt,
-        c.updatedAt,
-        c.deletedAt ?? null
-      );
-    }
-  });
 }
 
 /**

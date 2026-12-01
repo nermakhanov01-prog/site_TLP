@@ -1,3 +1,9 @@
+import {
+  formatErrorWithRequestId,
+  parseApiErrorResponse,
+  parseNetworkError,
+  type ParsedApiError,
+} from "@/lib/api/client";
 import { generateSecureId } from "@/lib/id";
 import type {
   CompanySettings,
@@ -9,45 +15,69 @@ import type {
 export class InvoiceApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly requestId?: string;
+  readonly retryable: boolean;
+  readonly retryAfterSec?: number;
   readonly fields?: string[];
+  readonly fieldErrors?: Record<string, string>;
 
-  constructor(status: number, code: string, message: string, fields?: string[]) {
-    super(message);
+  constructor(parsed: ParsedApiError) {
+    super(
+      formatErrorWithRequestId({
+        message: parsed.message,
+        requestId: parsed.requestId,
+      })
+    );
     this.name = "InvoiceApiError";
-    this.status = status;
-    this.code = code;
-    this.fields = fields;
+    this.status = parsed.status;
+    this.code = parsed.code;
+    this.requestId = parsed.requestId;
+    this.retryable = parsed.retryable;
+    this.retryAfterSec = parsed.retryAfterSec;
+    this.fields = parsed.fields;
+    this.fieldErrors = parsed.fieldErrors;
   }
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    cache: "no-store",
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...init?.headers,
-    },
-  });
-  let payload: unknown = null;
+  let res: Response;
   try {
-    payload = await res.json();
-  } catch {
-    payload = null;
+    res = await fetch(url, {
+      cache: "no-store",
+      ...init,
+      headers: {
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...init?.headers,
+      },
+    });
+  } catch (err) {
+    throw new InvoiceApiError(parseNetworkError(err, "ru"));
   }
+
   if (!res.ok) {
-    const body = (payload ?? {}) as { error?: string; message?: string; fields?: string[] };
-    throw new InvoiceApiError(
-      res.status,
-      body.error ?? "error",
-      body.message ?? "Не удалось выполнить операцию",
-      body.fields
-    );
+    const parsed = await parseApiErrorResponse(res, "ru");
+    throw new InvoiceApiError(parsed);
   }
-  return payload as T;
+
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new InvoiceApiError({
+      status: res.status,
+      code: "invalid_response",
+      message: "Сервер вернул некорректный ответ.",
+      requestId: res.headers.get("X-Request-Id") || undefined,
+      retryable: true,
+    });
+  }
 }
 
 export type ListResponse = { rows: InvoiceListRow[]; total: number };
+export type CountsResponse = {
+  counts: Record<string, number>;
+  activeCounts?: Record<string, number>;
+  cancelledCounts?: Record<string, number>;
+};
 
 export const invoiceApi = {
   list(params: { q?: string; status?: string; orderId?: string; offset?: number; limit?: number }) {
@@ -114,7 +144,7 @@ export const invoiceApi = {
     });
   },
   counts(orderIds: string[]) {
-    return request<{ counts: Record<string, number> }>(
+    return request<CountsResponse>(
       `/api/invoices/counts?orderIds=${encodeURIComponent(orderIds.join(","))}`
     );
   },
@@ -128,18 +158,15 @@ export const invoiceApi = {
     });
   },
   async pdfBlob(id: string): Promise<{ blob: Blob; filename: string }> {
-    const res = await fetch(`/api/invoices/${id}/pdf`, { cache: "no-store" });
+    let res: Response;
+    try {
+      res = await fetch(`/api/invoices/${id}/pdf`, { cache: "no-store" });
+    } catch (err) {
+      throw new InvoiceApiError(parseNetworkError(err, "ru"));
+    }
     if (!res.ok) {
-      let message = "Не удалось получить PDF";
-      let code = "error";
-      try {
-        const body = (await res.json()) as { error?: string; message?: string };
-        message = body.message ?? message;
-        code = body.error ?? code;
-      } catch {
-        // not JSON
-      }
-      throw new InvoiceApiError(res.status, code, message);
+      const parsed = await parseApiErrorResponse(res, "ru");
+      throw new InvoiceApiError(parsed);
     }
     const disposition = res.headers.get("Content-Disposition") ?? "";
     const match = /filename="([^"]+)"/.exec(disposition);

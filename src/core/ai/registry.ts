@@ -1,3 +1,4 @@
+import { logSafeAIDiagnostic } from "./errors";
 import type {
   AIAction,
   AIContext,
@@ -30,6 +31,7 @@ export type ToolExecutionOutcome = {
   resultJson: string;
   actions: AIAction[];
   ok: boolean;
+  error?: string;
   durationMs: number;
 };
 
@@ -128,20 +130,35 @@ export class ToolRegistry {
 
     try {
       const outcome = await tool.execute(parsedArgs, context);
+      const dataObj =
+        outcome.data && typeof outcome.data === "object"
+          ? (outcome.data as Record<string, unknown>)
+          : null;
+      const reportedFailure =
+        dataObj?.submitted === false ||
+        dataObj?.created === false ||
+        dataObj?.ok === false;
+      const reportedError =
+        typeof dataObj?.error === "string" ? dataObj.error : undefined;
+
       return {
-        resultJson: JSON.stringify({ ok: true, data: outcome.data }),
+        resultJson: JSON.stringify({
+          ok: !reportedFailure,
+          ...(reportedError ? { error: reportedError } : {}),
+          data: outcome.data,
+        }),
         actions: outcome.actions ?? [],
-        ok: true,
+        ok: !reportedFailure,
+        error: reportedError,
         durationMs: Date.now() - startedAt,
       };
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "tool_execution_failed";
-      console.error(`[ai-core:tool:${call.name}]`, error);
+      logSafeAIDiagnostic(`tool:${call.name}`, error);
       return {
-        resultJson: JSON.stringify({ ok: false, error: message }),
+        resultJson: JSON.stringify({ ok: false, error: "tool_execution_failed" }),
         actions: [],
         ok: false,
+        error: "tool_execution_failed",
         durationMs: Date.now() - startedAt,
       };
     }

@@ -1,17 +1,21 @@
-import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
+import { NextRequest } from "next/server";
+import { apiJsonOk, runApiRoute } from "@/lib/api/handler";
 import { getClientsWithStats } from "@/lib/clients";
-import { enforceRateLimit } from "@/lib/http";
 
 export async function GET(request: NextRequest) {
-  const limited = enforceRateLimit(request, "admin-clients-read", 120, 60_000);
-  if (limited) return limited;
-
-  const ok = await isAdminAuthenticated(request);
-  if (!ok) {
-    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  }
-  return NextResponse.json(await getClientsWithStats(), {
-    headers: { "Cache-Control": "no-store" },
-  });
+  return runApiRoute(
+    request,
+    {
+      routeName: "api/clients:GET",
+      rateLimit: {
+        prefix: "admin-clients-read",
+        limit: 120,
+        windowMs: 60_000,
+      },
+      requireAdmin: true,
+    },
+    async ({ requestId }) => {
+      return apiJsonOk(await getClientsWithStats(), 200, { requestId });
+    }
+  );
 }

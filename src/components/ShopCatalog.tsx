@@ -13,6 +13,7 @@ import { Product, ProductType } from "@/lib/product-utils";
 import { Locale } from "@/lib/site";
 
 type TypeFilter = "all" | ProductType;
+type CurrencyFilter = "all" | DisplayCurrency;
 
 type Props = {
   products: Product[];
@@ -21,13 +22,26 @@ type Props = {
 };
 
 export function ShopCatalog({ products, dict, locale }: Props) {
-  const [currency, setCurrency] = useState<DisplayCurrency>("KZT");
+  const [currencyFilter, setCurrencyFilter] = useState<CurrencyFilter>("all");
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
 
+  const availableCurrencies = useMemo(() => {
+    const present = new Set(products.map((p) => normalizeCurrencyCode(p.currency)));
+    return CURRENCIES.filter((c) => present.has(c.code));
+  }, [products]);
+
   const filtered = useMemo(() => {
-    if (typeFilter === "all") return products;
-    return products.filter((p) => p.type === typeFilter);
-  }, [products, typeFilter]);
+    return products.filter((p) => {
+      if (typeFilter !== "all" && p.type !== typeFilter) return false;
+      if (
+        currencyFilter !== "all" &&
+        normalizeCurrencyCode(p.currency) !== currencyFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [products, typeFilter, currencyFilter]);
 
   return (
     <div>
@@ -42,19 +56,24 @@ export function ShopCatalog({ products, dict, locale }: Props) {
 
       <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div className="flex flex-col gap-3 sm:flex-row">
-          <Field label={dict.shop.currencyLabel} className="min-w-[160px]">
-            <select
-              value={currency}
-              onChange={(e) => setCurrency(e.target.value as DisplayCurrency)}
-              className={fieldControlClass}
-            >
-              {CURRENCIES.map((item) => (
-                <option key={item.code} value={item.code}>
-                  {locale === "kk" ? item.labelKk : item.labelRu} ({item.symbol})
-                </option>
-              ))}
-            </select>
-          </Field>
+          {availableCurrencies.length > 1 && (
+            <Field label={dict.shop.currencyLabel} className="min-w-[160px]">
+              <select
+                value={currencyFilter}
+                onChange={(e) =>
+                  setCurrencyFilter(e.target.value as CurrencyFilter)
+                }
+                className={fieldControlClass}
+              >
+                <option value="all">{dict.shop.typeAll}</option>
+                {availableCurrencies.map((item) => (
+                  <option key={item.code} value={item.code}>
+                    {locale === "kk" ? item.labelKk : item.labelRu} ({item.symbol})
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
 
           <Field label={dict.shop.typeLabel} className="min-w-[160px]">
             <select
@@ -73,7 +92,7 @@ export function ShopCatalog({ products, dict, locale }: Props) {
         </p>
       </div>
 
-      {products.some((p) => normalizeCurrencyCode(p.currency) !== currency) && (
+      {availableCurrencies.length > 1 && (
         <p className="mb-6 text-xs text-muted">{dict.shop.currencyHint}</p>
       )}
 
@@ -89,7 +108,6 @@ export function ShopCatalog({ products, dict, locale }: Props) {
               locale={locale}
               addLabel={dict.shop.addToCart}
               addedLabel={dict.shop.addedToCart}
-              displayCurrency={currency}
               typeProductLabel={dict.shop.typeProduct}
               typeServiceLabel={dict.shop.typeService}
             />

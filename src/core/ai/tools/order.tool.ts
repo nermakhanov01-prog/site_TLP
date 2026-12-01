@@ -1,14 +1,12 @@
 import {
-  claimOrderTelegramNotification,
   createOrder,
-  releaseOrderTelegramClaim,
   type OrderChannel,
 } from "@/lib/orders";
 import { isValidKzPhone, normalizePhoneKey } from "@/lib/phone";
 import { formatPrice } from "@/lib/products";
 import { rateLimit } from "@/lib/rate-limit";
 import { site } from "@/lib/site";
-import { notifyTelegramOptional } from "@/lib/telegram";
+import { logSafeAIDiagnostic } from "../errors";
 import { defineTool } from "../registry";
 
 type OrderToolArgs = {
@@ -37,7 +35,7 @@ export const orderTool = defineTool<OrderToolArgs>({
       },
       customerPhone: {
         type: "string",
-        description: "Казахстанский мобильный номер клиента (+7 7XX XXX XX XX)",
+        description: "Казахстанский номер клиента — мобильный или городской (+7 7XX XXX XX XX)",
       },
       productId: {
         type: "string",
@@ -45,7 +43,7 @@ export const orderTool = defineTool<OrderToolArgs>({
       },
       qty: {
         type: "integer",
-        description: "Количество (по умолчанию 1)",
+        description: "Целое количество от 1 до 20 (по умолчанию 1)",
       },
       preferredChannel: {
         type: "string",
@@ -59,7 +57,18 @@ export const orderTool = defineTool<OrderToolArgs>({
     const customerName = String(args.customerName || "").trim().slice(0, 100);
     const customerPhone = String(args.customerPhone || "").trim().slice(0, 32);
     const productId = String(args.productId || "").trim().slice(0, 64);
-    const qty = Math.max(1, Math.min(20, Math.floor(Number(args.qty) || 1)));
+    const rawQty = args.qty === undefined ? 1 : Number(args.qty);
+    if (!Number.isFinite(rawQty) || !Number.isInteger(rawQty) || rawQty < 1 || rawQty > 20) {
+      return {
+        data: {
+          created: false,
+          error: "invalid_qty",
+          instruction:
+            "Количество должно быть целым числом от 1 до 20. Уточните корректное количество у клиента и НЕ сообщайте, что заказ оформлен.",
+        },
+      };
+    }
+    const qty = rawQty;
     const channel: OrderChannel =
       args.preferredChannel === "telegram" ? "telegram" : "whatsapp";
     const ru = context.locale !== "kk";
@@ -70,7 +79,7 @@ export const orderTool = defineTool<OrderToolArgs>({
           created: false,
           error: "invalid_customer_details",
           instruction:
-            "Проверьте, что указаны имя клиента и полный казахстанский номер (+7 7XX XXX XX XX — ровно 11 цифр).",
+            "Проверьте, что указаны имя клиента и полный казахстанский номер (+7 7XX XXX XX XX — ровно 11 цифр, мобильный или городской).",
         },
       };
     }
@@ -100,18 +109,25 @@ export const orderTool = defineTool<OrderToolArgs>({
     }
 
     const phoneKey = normalizePhoneKey(customerPhone);
-    // 5-minute idempotency window: if user immediately follows up with "лучше в Telegram",
-    // `createOrder` updates the channel on the existing order instead of duplicating it.
-    const timeBucket = Math.floor(Date.now() / (5 * 60_000));
-    const idempotencyKey = `ai-order:${context.sessionId || "anon"}:${phoneKey}:${productId}:${qty}:${timeBucket}`;
+    // 5-minute idempotency window (anchored to original turn timestamp on retries)
+    const rawAnchor = Number(context.metadata?.turnTimestampMs);
+    const anchorMs =
+      Number.isFinite(rawAnchor) && rawAnchor > 0 ? rawAnchor : Date.now();
+    const timeBucket = Math.floor(anchorMs / (5 * 60_000));
+    const idempotencyKey = context.sessionId
+      ? `ai-order:${context.sessionId}:${phoneKey}:${productId}:${qty}:${timeBucket}`
+      : context.turnId
+        ? `ai-order:turn:${context.turnId}:${phoneKey}:${productId}:${qty}`
+        : `ai-order:anon:${phoneKey}:${productId}:${qty}:${timeBucket}`;
 
-    let order;
+    let order: Awaited<ReturnType<typeof createOrder>>;
     try {
       order = await createOrder({
         customerName,
         customerPhone,
         channel,
         idempotencyKey,
+        strictItems: true,
         items: [{ productId, qty }],
       });
     } catch (error) {
@@ -122,26 +138,46 @@ export const orderTool = defineTool<OrderToolArgs>({
             created: false,
             error: "unknown_or_inactive_product",
             instruction:
-              "Пакет с таким productId не найден или неактивен. Вызовите get_service_packages и укажите точный id из списка.",
+              "Пакет с таким productId не найден или неактивен. Вызовите get_service_packages и укажите точный id из списка. НЕ сообщайте, что заказ оформлен.",
           },
         };
       }
-      throw error;
+      if (
+        code === "invalid_qty" ||
+        code === "qty_limit_exceeded" ||
+        code === "mixed_currency" ||
+        code === "too_many_items"
+      ) {
+        return {
+          data: {
+            created: false,
+            error: code,
+            instruction:
+              "Недопустимые параметры заказа (количество, лимит позиций или разные валюты). НЕ сообщайте клиенту, что заказ оформлен — уточните детали.",
+          },
+        };
+      }
+      logSafeAIDiagnostic("tool:create_service_order", error);
+      return {
+        data: {
+          created: false,
+          error: "storage_failed",
+          instruction: `Не удалось сохранить заказ в системе. НЕ сообщайте клиенту, что заказ оформлен — предложите оформить через сайт или написать в WhatsApp (${site.whatsapp}).`,
+        },
+      };
+    }
+
+    if (!order?.id) {
+      return {
+        data: {
+          created: false,
+          error: "storage_unconfirmed",
+          instruction: `Сохранение заказа не подтверждено. НЕ сообщайте клиенту, что заказ оформлен — предложите оформить через сайт или WhatsApp (${site.whatsapp}).`,
+        },
+      };
     }
 
     const totalFormatted = formatPrice(order.total, order.currency);
-
-    // Cross-process atomic deduplication via SQLite `telegram_notified_at`
-    if (claimOrderTelegramNotification(order.id)) {
-      const sent = await notifyTelegramOptional([
-        `Новый заказ #${order.id} из AI-чата (${order.channel})`,
-        `Клиент: ${order.customerName} (${order.customerPhone})`,
-        `Услуга: ${order.items.map((i) => `${i.title} ×${i.qty}`).join(", ")}`,
-        `Сумма: ${totalFormatted}`,
-      ]);
-      // Keep the claim only after a successful send; otherwise allow a retry.
-      if (!sent) releaseOrderTelegramClaim(order.id);
-    }
 
     return {
       data: {
@@ -151,6 +187,8 @@ export const orderTool = defineTool<OrderToolArgs>({
         items: order.items,
         total: order.total,
         formattedTotal: totalFormatted,
+        instruction:
+          "Подтвердите клиенту, что заказ сохранён (укажите сумму), и сообщите, что специалист свяжется для уточнения деталей.",
       },
       actions: [
         {

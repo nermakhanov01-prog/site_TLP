@@ -63,6 +63,24 @@ export type InvoicePayment = {
   createdAt: string;
 };
 
+export type PaymentAdjustmentKind = "refund" | "storno";
+
+/**
+ * Append-only accounting adjustment (refund or storno) linked to an original payment.
+ * Records a ledger/accounting event without deleting or altering the original payment.
+ */
+export type InvoicePaymentAdjustment = {
+  id: string;
+  invoiceId: string;
+  originalPaymentId: string;
+  kind: PaymentAdjustmentKind;
+  amountMinor: number;
+  reason: string;
+  adjustedAt: string;
+  adminActor: string;
+  createdAt: string;
+};
+
 export type InvoiceCustomer = {
   name: string;
   binIin: string;
@@ -99,9 +117,11 @@ export type Invoice = {
   vatMinor: number;
   totalMinor: number;
   paidMinor: number;
+  adjustedMinor: number;
   remainingMinor: number;
   items: InvoiceItem[];
   payments: InvoicePayment[];
+  adjustments: InvoicePaymentAdjustment[];
   pdfStatus: InvoicePdfStatus;
   pdfSha256: string | null;
   pdfSize: number | null;
@@ -203,7 +223,10 @@ export const MAX_TERMS_CHARS = 2000;
 export const MAX_NOTE_CHARS = 1000;
 export const MAX_PURPOSE_CHARS = 300;
 export const MAX_CANCEL_REASON_CHARS = 300;
+export const MAX_ADJUSTMENT_REASON_CHARS = 300;
+export const MAX_ADMIN_ACTOR_CHARS = 120;
 export const MAX_PAYMENT_REFERENCE_CHARS = 120;
 export const MAX_PAYMENT_NOTE_CHARS = 300;
 export const MAX_PAYMENTS_PER_INVOICE = 200;
+export const MAX_ADJUSTMENTS_PER_INVOICE = 200;
 export const INVOICE_REQUEST_MAX_BYTES = 128 * 1024;

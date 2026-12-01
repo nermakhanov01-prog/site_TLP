@@ -1,14 +1,8 @@
 import { revalidatePath, revalidateTag } from "next/cache";
-import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
+import { NextRequest } from "next/server";
+import { ApiError, type ApiFieldErrors } from "@/lib/api/errors";
+import { apiJsonOk, runApiRoute } from "@/lib/api/handler";
 import { parseSupportedCurrency } from "@/lib/currency";
-import {
-  InvalidJsonError,
-  enforceRateLimit,
-  invalidJsonResponse,
-  readJsonObject,
-  rejectCrossOrigin,
-} from "@/lib/http";
 import { createProduct, getProducts } from "@/lib/products";
 import { normalizeIncludes, validateProductImageUrl } from "@/lib/product-utils";
 
@@ -24,90 +18,120 @@ function revalidateCatalogPages() {
 
 export async function GET(request: NextRequest) {
   const all = request.nextUrl.searchParams.get("all") === "1";
-  if (all) {
-    const limited = enforceRateLimit(request, "admin-products-read", 120, 60_000);
-    if (limited) return limited;
-
-    const ok = await isAdminAuthenticated(request);
-    if (!ok) {
-      return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  return runApiRoute(
+    request,
+    {
+      routeName: "api/products:GET",
+      ...(all
+        ? {
+            rateLimit: {
+              prefix: "admin-products-read",
+              limit: 120,
+              windowMs: 60_000,
+            },
+            requireAdmin: true,
+          }
+        : {}),
+    },
+    async ({ requestId }) => {
+      if (all) {
+        return apiJsonOk(await getProducts(), 200, { requestId });
+      }
+      // Read live catalog directly from SQLite WAL so CartProvider & CheckoutModal always see
+      // immediate price/availability truth across all workers without cache lag.
+      const active = (await getProducts()).filter((p) => p.active);
+      return apiJsonOk(active, 200, { requestId });
     }
-    return NextResponse.json(await getProducts(), {
-      headers: { "Cache-Control": "no-store" },
-    });
-  }
-  // Read live catalog directly from SQLite WAL so CartProvider & CheckoutModal always see
-  // immediate price/availability truth across all workers without cache lag.
-  const active = (await getProducts()).filter((p) => p.active);
-  return NextResponse.json(active, {
-    headers: { "Cache-Control": "no-store" },
-  });
+  );
 }
 
 export async function POST(request: NextRequest) {
-  const limited = enforceRateLimit(request, "admin-products-write", 60, 60_000);
-  if (limited) return limited;
+  return runApiRoute(
+    request,
+    {
+      routeName: "api/products:POST",
+      rateLimit: {
+        prefix: "admin-products-write",
+        limit: 60,
+        windowMs: 60_000,
+      },
+      requireAdmin: true,
+      mutation: true,
+      body: { maxBytes: 65_536, requireObject: true },
+    },
+    async ({ body, requestId }) => {
+      const data = body as Record<string, unknown>;
+      const title = String(data.title || "").trim();
+      const description = String(data.description || "").trim();
+      const price = Number(data.price);
+      const currency =
+        data.currency === undefined || data.currency === ""
+          ? "₸"
+          : parseSupportedCurrency(data.currency);
+      if (!currency) {
+        throw new ApiError("invalid_currency", 400, "Недопустимая валюта товара.", {
+          fieldErrors: { currency: "Выберите поддерживаемую валюту (₸, $, ₽)." },
+        });
+      }
 
-  const ok = await isAdminAuthenticated(request);
-  if (!ok) {
-    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  }
-  const forbidden = rejectCrossOrigin(request);
-  if (forbidden) return forbidden;
+      const type = data.type === "product" ? "product" : "service";
+      const rawImage = data.image === undefined ? "" : data.image;
+      const image = validateProductImageUrl(rawImage);
+      if (image === null) {
+        throw new ApiError(
+          "invalid_image_url",
+          400,
+          "URL изображения должен быть пустым, начинаться с https:// или быть локальным путём вида /images/...",
+          {
+            fieldErrors: {
+              image:
+                "Укажите локальный путь /images/... или корректный HTTPS-адрес.",
+            },
+          }
+        );
+      }
 
-  let body: Record<string, unknown>;
-  try {
-    body = await readJsonObject(request, { maxBytes: 65_536 });
-  } catch (err) {
-    if (err instanceof InvalidJsonError) return invalidJsonResponse();
-    throw err;
-  }
+      const fieldErrors: ApiFieldErrors = {};
+      if (!title) fieldErrors.title = "Укажите название.";
+      if (!description) fieldErrors.description = "Укажите описание.";
+      if (!Number.isFinite(price) || price < 0) {
+        fieldErrors.price = "Укажите корректную неотрицательную цену.";
+      }
+      if (Object.keys(fieldErrors).length > 0) {
+        throw new ApiError(
+          "invalid_fields",
+          400,
+          "Проверьте обязательные поля товара.",
+          { fieldErrors }
+        );
+      }
 
-  const title = String(body.title || "").trim();
-  const description = String(body.description || "").trim();
-  const price = Number(body.price);
-  const currency =
-    body.currency === undefined || body.currency === ""
-      ? "₸"
-      : parseSupportedCurrency(body.currency);
-  if (!currency) {
-    return NextResponse.json({ error: "invalid_currency" }, { status: 400 });
-  }
-  const type = body.type === "product" ? "product" : "service";
-  const rawImage = body.image === undefined ? "" : body.image;
-  const image = validateProductImageUrl(rawImage);
-  if (image === null) {
-    return NextResponse.json({ error: "invalid_image_url" }, { status: 400 });
-  }
+      const cover = String(data.cover || "").trim();
+      const format = String(data.format || "").trim();
+      const duration = String(data.duration || "").trim();
+      const includes = normalizeIncludes(
+        typeof data.includes === "string"
+          ? data.includes.split("\n")
+          : data.includes
+      );
+      const active = data.active !== false;
 
-  const cover = String(body.cover || "").trim();
-  const format = String(body.format || "").trim();
-  const duration = String(body.duration || "").trim();
-  const includes = normalizeIncludes(
-    typeof body.includes === "string"
-      ? body.includes.split("\n")
-      : body.includes
+      const product = await createProduct({
+        title,
+        description,
+        price,
+        currency,
+        type,
+        image,
+        cover,
+        format,
+        duration,
+        includes,
+        active,
+      });
+
+      revalidateCatalogPages();
+      return apiJsonOk(product, 201, { requestId });
+    }
   );
-  const active = body.active !== false;
-
-  if (!title || !description || !Number.isFinite(price) || price < 0) {
-    return NextResponse.json({ error: "invalid_fields" }, { status: 400 });
-  }
-
-  const product = await createProduct({
-    title,
-    description,
-    price,
-    currency,
-    type,
-    image,
-    cover,
-    format,
-    duration,
-    includes,
-    active,
-  });
-
-  revalidateCatalogPages();
-  return NextResponse.json(product, { status: 201 });
 }

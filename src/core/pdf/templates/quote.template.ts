@@ -196,9 +196,9 @@ function buildQuoteDocument(
   if (
     options.showPrices &&
     options.showTotal &&
-    data.total !== undefined &&
-    data.currency !== undefined
+    data.totalsByCurrency.length > 0
   ) {
+    const multiCurrency = data.totalsByCurrency.length > 1;
     content.push(
       buildTotalsCard({
         lines: [
@@ -206,11 +206,13 @@ function buildQuoteDocument(
             label: dict.totals.itemsCount,
             value: String(data.itemsTotalQty),
           },
-          {
-            label: dict.totals.total,
-            value: formatPdfMoney(data.total, data.currency),
+          ...data.totalsByCurrency.map((bucket) => ({
+            label: multiCurrency
+              ? `${dict.totals.total} (${bucket.currency})`
+              : dict.totals.total,
+            value: formatPdfMoney(bucket.total, bucket.currency),
             emphasis: true,
-          },
+          })),
         ],
         note: data.mixedCurrencies ? dict.totals.mixedCurrencyNote : undefined,
       })

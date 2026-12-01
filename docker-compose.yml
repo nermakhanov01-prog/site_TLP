@@ -1,0 +1,27 @@
+name: turan
+
+services:
+  app:
+    build: .
+    image: turan-law-partners:latest
+    container_name: turan-app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env.docker
+    environment:
+      NODE_ENV: production
+      DATABASE_PATH: /app/data/turan.db
+      # Подтверждение владельца для идемпотентных миграций схемы при старте контейнера
+      SQLITE_MIGRATION_CONFIRM_PRODUCTION: "yes"
+      SECURITY_MIGRATION_CONFIRM_PRODUCTION: "yes"
+      INVOICE_MIGRATION_CONFIRM_PRODUCTION: "yes"
+      INTEGRATIONS_MIGRATION_CONFIRM_PRODUCTION: "yes"
+    volumes:
+      # БД, PDF счетов и бэкапы живут в именованном томе и переживают пересоздание контейнера
+      - app-data:/app/data
+    stop_grace_period: 15s
+
+volumes:
+  app-data:

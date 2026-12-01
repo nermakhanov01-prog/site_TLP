@@ -17,28 +17,31 @@ import {
   INVOICES_SCHEMA_SQL,
   INVOICES_SEED_SQL,
   INVOICES_V2_MIGRATION_ID,
+  INVOICES_V3_MIGRATION_ID,
   INVOICE_TABLES,
+  applyInvoicesV3InTx,
 } from "./lib/invoices-schema.mjs";
-import { applyInvoicesV2InTx, hasColumn } from "./lib/security-schema.mjs";
+import {
+  createVerifiedPreMigrationBackup,
+  hasColumn,
+  hasMigration,
+  openDatabaseReadOnlySafe,
+  parseCliArgs,
+  snapshotCounts,
+  tableExists,
+} from "./lib/migration-utils.mjs";
+import { applyInvoicesV2InTx } from "./lib/security-schema.mjs";
 
-const args = process.argv.slice(2);
-
-function flag(name) {
-  return args.includes(name);
-}
-function option(name) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : undefined;
-}
+const cli = parseCliArgs();
 
 const dbPath = path.resolve(
-  option("--db") || process.env.DATABASE_PATH?.trim() || path.join(process.cwd(), "data", "turan.db")
+  cli.option("--db") || process.env.DATABASE_PATH?.trim() || path.join(process.cwd(), "data", "turan.db")
 );
-const apply = flag("--apply");
-const rollback = flag("--rollback");
-const forceDataLoss = flag("--force-data-loss");
+const apply = cli.flag("--apply");
+const rollback = cli.flag("--rollback");
+const forceDataLoss = cli.flag("--force-data-loss");
 const backupDir = path.resolve(
-  option("--backup-dir") || process.env.BACKUP_DIR?.trim() || path.join(path.dirname(dbPath), "backups")
+  cli.option("--backup-dir") || process.env.BACKUP_DIR?.trim() || path.join(path.dirname(dbPath), "backups")
 );
 
 const PROTECTED_TABLES = ["products", "clients", "orders", "order_items", "leads", "rate_limits"];
@@ -51,28 +54,6 @@ function fail(message) {
   process.exit(1);
 }
 
-function tableExists(db, name) {
-  return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
-  );
-}
-
-function countRows(db, table) {
-  if (!tableExists(db, table)) return null;
-  return db.prepare(`SELECT COUNT(*) AS c FROM "${table}"`).get().c;
-}
-
-function snapshotCounts(db, tables = PROTECTED_TABLES) {
-  const result = {};
-  for (const table of tables) result[table] = countRows(db, table);
-  return result;
-}
-
-function hasMigration(db, id) {
-  if (!tableExists(db, "schema_migrations")) return false;
-  return Boolean(db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(id));
-}
-
 function describeState(db) {
   const existing = INVOICE_TABLES.filter((t) => tableExists(db, t));
   const v1 = hasMigration(db, INVOICES_MIGRATION_ID);
@@ -80,33 +61,18 @@ function describeState(db) {
     hasMigration(db, INVOICES_V2_MIGRATION_ID) &&
     tableExists(db, "invoice_payments") &&
     hasColumn(db, "invoice_payments", "idempotency_key");
-  return { existing, v1, v2 };
+  const v3 =
+    hasMigration(db, INVOICES_V3_MIGRATION_ID) &&
+    tableExists(db, "invoice_payment_adjustments");
+  return { existing, v1, v2, v3 };
 }
 
 async function makeBackup(db) {
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const target = path.join(backupDir, `pre-invoices-${rollback ? "rollback-" : ""}${stamp}.db`);
-  const tmp = `${target}.tmp`;
-  await db.backup(tmp);
-  const check = new Database(tmp);
-  try {
-    check.pragma("journal_mode = DELETE");
-    const rows = check.pragma("integrity_check");
-    const ok = rows.length === 1 && rows[0].integrity_check === "ok";
-    if (!ok) throw new Error("Backup integrity_check failed");
-  } finally {
-    check.close();
-  }
-  for (const suffix of ["-wal", "-shm"]) {
-    try {
-      fs.unlinkSync(`${tmp}${suffix}`);
-    } catch {
-      // not present
-    }
-  }
-  fs.renameSync(tmp, target);
-  return target;
+  return createVerifiedPreMigrationBackup(
+    db,
+    backupDir,
+    `pre-invoices${rollback ? "-rollback" : ""}`
+  );
 }
 
 function assertNotProductionWithoutConfirmation() {
@@ -125,30 +91,35 @@ async function main() {
   log(`Mode: ${apply ? (rollback ? "ROLLBACK (apply)" : "APPLY") : "DRY RUN (no changes)"}`);
 
   if (!apply) {
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const handle = openDatabaseReadOnlySafe(dbPath);
+    const db = handle.db;
     try {
       const state = describeState(db);
       log(`Migration ${INVOICES_MIGRATION_ID} applied: ${state.v1 ? "yes" : "no"}`);
       log(`Migration ${INVOICES_V2_MIGRATION_ID} applied: ${state.v2 ? "yes" : "no"}`);
+      log(`Migration ${INVOICES_V3_MIGRATION_ID} applied: ${state.v3 ? "yes" : "no"}`);
       log(`Invoice tables present: ${state.existing.length ? state.existing.join(", ") : "none"}`);
       log("Row counts of protected tables:");
-      for (const [t, c] of Object.entries(snapshotCounts(db))) {
+      for (const [t, c] of Object.entries(snapshotCounts(db, PROTECTED_TABLES))) {
         log(`  ${t}: ${c === null ? "(table missing)" : c}`);
       }
       if (rollback) {
         log("\nWould drop (rollback): " + INVOICE_TABLES.join(", "));
       } else if (!state.v1) {
         log("\nWould create: " + INVOICE_TABLES.join(", "));
-        log("Would apply: invoices_v1 + invoices_v2 (payment idempotency + strict status triggers)");
+        log("Would apply: invoices_v1 + invoices_v2 + invoices_v3 (payment idempotency, strict triggers, append-only refunds/storno)");
         log("Would seed: company_settings row id=1 with EMPTY requisites (no fabricated data)");
-      } else if (!state.v2) {
-        log("\nWould upgrade: invoices_v1 -> invoices_v2 (payment idempotency + strict status triggers)");
+      } else if (!state.v2 || !state.v3) {
+        const pending = [];
+        if (!state.v2) pending.push(INVOICES_V2_MIGRATION_ID);
+        if (!state.v3) pending.push(INVOICES_V3_MIGRATION_ID);
+        log(`\nWould upgrade: ${pending.join(" -> ")}`);
       } else {
         log("\nNothing to do: migration already applied.");
       }
       log("\nDry run only. Re-run with --apply to execute (a backup is created first).");
     } finally {
-      db.close();
+      handle.close();
     }
     return;
   }
@@ -163,11 +134,11 @@ async function main() {
   try {
     const state = describeState(db);
 
-    if (!rollback && state.v1 && state.v2) {
+    if (!rollback && state.v1 && state.v2 && state.v3) {
       log("Migration already applied. Nothing to do.");
       return;
     }
-    if (rollback && !state.v1 && !state.v2 && state.existing.length === 0) {
+    if (rollback && !state.v1 && !state.v2 && !state.v3 && state.existing.length === 0) {
       log("Invoice tables do not exist. Nothing to roll back.");
       return;
     }
@@ -185,7 +156,9 @@ async function main() {
     }
 
     const tablesToProtect =
-      !rollback && state.v1 ? [...PROTECTED_TABLES, ...INVOICE_TABLES] : PROTECTED_TABLES;
+      !rollback && state.v1
+        ? [...PROTECTED_TABLES, ...INVOICE_TABLES.filter((t) => tableExists(db, t))]
+        : PROTECTED_TABLES;
     const before = snapshotCounts(db, tablesToProtect);
 
     const backupPath = await makeBackup(db);
@@ -194,9 +167,10 @@ async function main() {
     const run = db.transaction(() => {
       if (rollback) {
         db.exec(INVOICES_ROLLBACK_SQL);
-        db.prepare("DELETE FROM schema_migrations WHERE id IN (?, ?)").run(
+        db.prepare("DELETE FROM schema_migrations WHERE id IN (?, ?, ?)").run(
           INVOICES_MIGRATION_ID,
-          INVOICES_V2_MIGRATION_ID
+          INVOICES_V2_MIGRATION_ID,
+          INVOICES_V3_MIGRATION_ID
         );
       } else {
         db.exec(`
@@ -228,6 +202,21 @@ async function main() {
             INVOICES_V2_MIGRATION_ID,
             now,
             JSON.stringify({ backup: path.basename(backupPath) })
+          );
+        }
+        if (!state.v3) {
+          applyInvoicesV3InTx(db);
+          db.prepare(
+            `INSERT INTO schema_migrations (id, applied_at, details_json)
+             VALUES (?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET applied_at = excluded.applied_at, details_json = excluded.details_json`
+          ).run(
+            INVOICES_V3_MIGRATION_ID,
+            now,
+            JSON.stringify({
+              table: "invoice_payment_adjustments",
+              backup: path.basename(backupPath),
+            })
           );
         }
       }

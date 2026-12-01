@@ -1,3 +1,5 @@
+import { isValidBusinessPhone } from "@/lib/phone";
+
 /**
  * Pure validators for Kazakhstan requisites and common invoice fields.
  * No I/O, no server-only imports (also used by the admin UI).
@@ -70,7 +72,7 @@ export function validateEmail(raw: string): boolean {
 }
 
 export function validatePhoneLoose(raw: string): boolean {
-  return /^[+\d][\d\s()\-]{5,24}$/.test(raw);
+  return isValidBusinessPhone(raw);
 }
 
 /** Strict calendar date YYYY-MM-DD (no timezone games). */

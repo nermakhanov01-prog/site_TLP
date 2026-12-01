@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { InvoiceDraftInput } from "@/lib/invoices/types";
 
 /** Synthetic (test-only) 12-digit BIN/IIN with a valid checksum. */
 export function syntheticBin(seed: number): string {
@@ -96,7 +97,9 @@ export function runMigrationScript(dbPath: string, extraArgs: string[] = []): st
   );
 }
 
-export function sampleDraft(overrides: Record<string, unknown> = {}) {
+export function sampleDraft(
+  overrides: Partial<InvoiceDraftInput> = {}
+): InvoiceDraftInput {
   return {
     locale: "ru",
     currency: "KZT",

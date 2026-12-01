@@ -29,6 +29,8 @@ export default function CartPage() {
     ready,
     unavailableNotice,
     clearUnavailableNotice,
+    catalogStatus,
+    refreshCatalog,
   } = useCart();
   const [checkoutChannel, setCheckoutChannel] = useState<OrderChannel | null>(
     null
@@ -61,6 +63,25 @@ export default function CartPage() {
 
       <section className="bg-paper py-12 md:py-16">
         <Container>
+          {catalogStatus === "stale" && items.length > 0 && (
+            <div
+              role="alert"
+              className="mb-6 flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+            >
+              <span>
+                {locale === "kk"
+                  ? "Каталогқа қосылу мүмкін болмады — көрсетілген бағалардың өзектілігі тексерілмеген."
+                  : "Не удалось загрузить актуальный каталог — показаны сохранённые цены, их актуальность не проверена."}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshCatalog()}
+                className="border border-amber-400 bg-white px-3 py-1 text-xs font-medium text-amber-950 hover:bg-amber-100"
+              >
+                {locale === "kk" ? "Бағаларды тексеру" : "Проверить цены"}
+              </button>
+            </div>
+          )}
           {unavailableNotice && (
             <p className="mb-6 border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
               {dict.cart.unavailable}{" "}

@@ -9,6 +9,11 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  parseApiErrorResponse,
+  parseNetworkError,
+  type ParsedApiError,
+} from "@/lib/api/client";
 import { hasMixedCurrencies, sumMonetaryLines } from "@/lib/currency";
 import { MAX_ORDER_ITEMS, MAX_QTY_PER_ITEM } from "@/lib/order-limits";
 import type { Product } from "@/lib/product-utils";
@@ -20,6 +25,12 @@ export type CartItem = {
   currency: string;
   qty: number;
 };
+
+export type CatalogSyncStatus = "idle" | "loading" | "fresh" | "stale";
+
+export type CatalogRefreshResult =
+  | { ok: true; catalog: Product[] }
+  | { ok: false; error: ParsedApiError };
 
 type CartContextValue = {
   items: CartItem[];
@@ -35,7 +46,10 @@ type CartContextValue = {
   clearUnavailableNotice: () => void;
   limitNotice: boolean;
   clearLimitNotice: () => void;
-  refreshCatalog: () => Promise<void>;
+  catalogStatus: CatalogSyncStatus;
+  catalogError: ParsedApiError | null;
+  lastSyncedAt: string | null;
+  refreshCatalog: () => Promise<CatalogRefreshResult>;
   /** Returns `false` when the cart already holds the maximum number of distinct items. */
   addItem: (product: Product, qty?: number) => boolean;
   removeItem: (id: string) => void;
@@ -87,6 +101,9 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const [unavailableNotice, setUnavailableNotice] = useState(false);
   const [limitNotice, setLimitNotice] = useState(false);
+  const [catalogStatus, setCatalogStatus] = useState<CatalogSyncStatus>("idle");
+  const [catalogError, setCatalogError] = useState<ParsedApiError | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const itemsRef = useRef<CartItem[]>([]);
   itemsRef.current = items;
 
@@ -116,11 +133,31 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     }
   }, [items, ready]);
 
-  const refreshCatalog = useCallback(async () => {
+  const refreshCatalog = useCallback(async (): Promise<CatalogRefreshResult> => {
+    setCatalogStatus((prev) => (prev === "stale" ? "stale" : "loading"));
     try {
       const res = await fetch("/api/products", { cache: "no-store" });
-      if (!res.ok) return;
-      const catalog = (await res.json()) as Product[];
+      if (!res.ok) {
+        const error = await parseApiErrorResponse(res, "ru");
+        setCatalogStatus("stale");
+        setCatalogError(error);
+        return { ok: false, error };
+      }
+
+      const raw = await res.json();
+      if (!Array.isArray(raw)) {
+        const error: ParsedApiError = {
+          status: 502,
+          code: "invalid_catalog_response",
+          message: "Сервер вернул некорректный формат каталога.",
+          retryable: true,
+        };
+        setCatalogStatus("stale");
+        setCatalogError(error);
+        return { ok: false, error };
+      }
+
+      const catalog = raw as Product[];
       const byId = new Map(catalog.map((p) => [p.id, p]));
 
       setItems((prev) => {
@@ -154,8 +191,16 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         if (removed) setUnavailableNotice(true);
         return changed ? next : prev;
       });
-    } catch {
-      /* ignore offline sync */
+
+      setCatalogStatus("fresh");
+      setCatalogError(null);
+      setLastSyncedAt(new Date().toISOString());
+      return { ok: true, catalog };
+    } catch (err) {
+      const error = parseNetworkError(err, "ru");
+      setCatalogStatus("stale");
+      setCatalogError(error);
+      return { ok: false, error };
     }
   }, []);
 
@@ -245,6 +290,9 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       clearUnavailableNotice,
       limitNotice: showLimitNotice,
       clearLimitNotice,
+      catalogStatus,
+      catalogError,
+      lastSyncedAt,
       refreshCatalog,
       addItem,
       removeItem,
@@ -263,6 +311,9 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       clearUnavailableNotice,
       showLimitNotice,
       clearLimitNotice,
+      catalogStatus,
+      catalogError,
+      lastSyncedAt,
       refreshCatalog,
       addItem,
       removeItem,

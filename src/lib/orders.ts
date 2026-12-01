@@ -4,9 +4,13 @@ import {
   hasMixedCurrencies,
   normalizeCurrencyCode,
   sumMonetaryLines,
+  sumSingleCurrencyLines,
 } from "@/lib/currency";
 import { getDb, nextMonotonicIso, withImmediateTransaction } from "@/lib/db";
 import { generateSecureId } from "@/lib/id";
+import { enqueueOutboxTaskInTx } from "@/lib/integrations/outbox";
+import { nudgeOutboxWorker } from "@/lib/integrations/worker";
+import { majorToMinor } from "@/lib/invoices/money";
 import {
   MAX_CUSTOMER_NAME_LENGTH,
   MAX_ORDER_ITEMS,
@@ -86,6 +90,7 @@ type ProductCatalogRow = {
 };
 
 const MAX_ITEMS = MAX_ORDER_ITEMS;
+const MAX_RAW_ORDER_LINES = 500;
 const MAX_PHONE_LENGTH = 32;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -138,17 +143,18 @@ function rowToOrder(row: OrderRow, itemRows: OrderItemRow[]): Order {
     title: i.title,
     price: Number(i.price) || 0,
     currency: i.currency || "₸",
-    qty: Math.min(MAX_QTY_PER_ITEM, Math.max(1, Math.floor(Number(i.qty) || 1))),
+    qty: Math.max(1, Math.trunc(Number(i.qty) || 1)),
   }));
   const computed = sumMonetaryLines(items);
+  const useComputed = items.length > 0 && !computed.mixed;
 
   return {
     id: row.id,
     customerName: row.customer_name,
     customerPhone: row.customer_phone,
     items,
-    total: items.length > 0 ? computed.total : Number(row.total) || 0,
-    currency: items.length > 0 ? computed.currency : row.currency || "₸",
+    total: useComputed ? computed.total : Number(row.total) || 0,
+    currency: useComputed ? computed.currency : row.currency || "₸",
     channel: normalizeChannel(row.channel),
     status: normalizeStatus(row.status),
     createdAt: row.created_at,
@@ -157,34 +163,68 @@ function rowToOrder(row: OrderRow, itemRows: OrderItemRow[]): Order {
   };
 }
 
+/**
+ * Validates and merges raw order lines strictly:
+ * - rejects non-integer, <= 0, NaN, or > MAX_QTY_PER_ITEM quantities without silent clamping;
+ * - merges duplicate productIds BEFORE checking MAX_ITEMS (never slices/drops lines silently);
+ * - rejects if merged quantity for any product exceeds MAX_QTY_PER_ITEM.
+ */
+function parseAndMergeOrderLines(
+  rawItems: { productId: string; qty: number }[]
+): Map<string, number> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new Error("empty_items");
+  }
+  if (rawItems.length > MAX_RAW_ORDER_LINES) {
+    throw new Error("too_many_items");
+  }
+
+  const merged = new Map<string, number>();
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== "object") {
+      throw new Error("invalid_fields");
+    }
+    const productId = String(raw.productId ?? "").trim();
+    if (!productId) {
+      throw new Error("unavailable_items");
+    }
+    const qty = raw.qty;
+    if (
+      typeof qty !== "number" ||
+      !Number.isFinite(qty) ||
+      !Number.isInteger(qty) ||
+      qty <= 0
+    ) {
+      throw new Error("invalid_qty");
+    }
+    if (qty > MAX_QTY_PER_ITEM) {
+      throw new Error("qty_limit_exceeded");
+    }
+    const nextQty = (merged.get(productId) || 0) + qty;
+    if (nextQty > MAX_QTY_PER_ITEM) {
+      throw new Error("qty_limit_exceeded");
+    }
+    merged.set(productId, nextQty);
+  }
+
+  if (merged.size === 0) {
+    throw new Error("empty_items");
+  }
+  if (merged.size > MAX_ITEMS) {
+    throw new Error("too_many_items");
+  }
+  return merged;
+}
+
 function resolveItemsInTx(
   db: Database.Database,
-  rawItems: { productId: string; qty: number }[],
+  merged: Map<string, number>,
   strict: boolean
 ): OrderItem[] {
   const rows = db
     .prepare("SELECT id, title, price, currency, active FROM products")
     .all() as ProductCatalogRow[];
   const byId = new Map(rows.map((p) => [p.id, p]));
-
-  const merged = new Map<string, number>();
-  for (const raw of rawItems.slice(0, MAX_ITEMS)) {
-    const productId = String(raw.productId || "").trim();
-    if (!productId) {
-      if (strict) throw new Error("unavailable_items");
-      continue;
-    }
-    const product = byId.get(productId);
-    if (!product || product.active === 0) {
-      if (strict) throw new Error("unavailable_items");
-      continue;
-    }
-    const qty = Math.min(
-      MAX_QTY_PER_ITEM,
-      Math.max(1, Math.floor(Number(raw.qty) || 1))
-    );
-    merged.set(productId, (merged.get(productId) || 0) + qty);
-  }
 
   const items: OrderItem[] = [];
   for (const [productId, qty] of merged) {
@@ -198,7 +238,7 @@ function resolveItemsInTx(
       title: product.title,
       price: Number(product.price) || 0,
       currency: product.currency || "₸",
-      qty: Math.min(MAX_QTY_PER_ITEM, qty),
+      qty,
     });
   }
   return items;
@@ -298,24 +338,34 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
     throw new Error("invalid_customer");
   }
 
-  if (!Array.isArray(input.items) || input.items.length === 0) {
-    throw new Error("empty_items");
+  // Validate expectedTotal strictly before opening a write transaction
+  let expectedTotalMinor: number | undefined;
+  if (input.expectedTotal !== undefined) {
+    if (
+      typeof input.expectedTotal !== "number" ||
+      !Number.isFinite(input.expectedTotal) ||
+      input.expectedTotal < 0
+    ) {
+      throw new Error("invalid_expected_total");
+    }
+    try {
+      expectedTotalMinor = majorToMinor(input.expectedTotal);
+    } catch {
+      throw new Error("invalid_expected_total");
+    }
   }
 
-  const distinctProducts = new Set(
-    input.items.map((item) => String(item?.productId ?? "").trim())
-  );
-  if (distinctProducts.size > MAX_ITEMS) {
-    throw new Error("too_many_items");
-  }
+  // Merge duplicates & strictly validate qty BEFORE checking MAX_ITEMS (never slice or clamp)
+  const mergedItems = parseAndMergeOrderLines(input.items);
 
   const idempotencyKey = scopeIdempotencyKey(
     phoneKey,
     normalizeIdempotencyKey(input.idempotencyKey)
   );
 
-  return withImmediateTransaction((db) => {
+  const savedOrder = withImmediateTransaction((db) => {
     const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     // 1. Idempotency check FIRST inside BEGIN IMMEDIATE transaction
     if (idempotencyKey) {
@@ -339,6 +389,12 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
               updated_at: nextUpdated,
             };
           }
+          enqueueOutboxTaskInTx(db, {
+            eventType: "order.created",
+            destination: "telegram",
+            entityId: existingRow.id,
+            nowIso,
+          });
           const existingItems = db
             .prepare("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC")
             .all(existingRow.id) as OrderItemRow[];
@@ -353,7 +409,7 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
     }
 
     // 2. Resolve live catalog rows inside the same transaction (zero TOCTOU race)
-    const resolvedItems = resolveItemsInTx(db, input.items, strictItems);
+    const resolvedItems = resolveItemsInTx(db, mergedItems, strictItems);
     if (resolvedItems.length === 0) {
       throw new Error("empty_items");
     }
@@ -362,26 +418,19 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
       throw new Error("mixed_currency");
     }
 
-    const { total, currency } = sumMonetaryLines(resolvedItems);
+    const { total, totalMinor, currency } = sumSingleCurrencyLines(resolvedItems);
 
-    // 3. Detect silent price changes while customer had CheckoutModal open
-    if (
-      input.expectedTotal !== undefined &&
-      Number.isFinite(input.expectedTotal)
-    ) {
+    // 3. Detect silent price changes while customer had CheckoutModal open (exact integer minor comparison)
+    if (expectedTotalMinor !== undefined) {
       const sameCurrency =
         !input.expectedCurrency ||
         normalizeCurrencyCode(input.expectedCurrency) ===
           normalizeCurrencyCode(currency);
-      if (
-        !sameCurrency ||
-        Math.round(input.expectedTotal * 100) !== Math.round(total * 100)
-      ) {
+      if (!sameCurrency || expectedTotalMinor !== totalMinor) {
         throw new Error("price_changed");
       }
     }
 
-    const nowIso = new Date(nowMs).toISOString();
     const order: Order = {
       id: makeOrderId(),
       customerName,
@@ -432,7 +481,7 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
       );
     }
 
-    // 4. Atomically sync CRM client in the exact same transaction
+    // 4. Atomically sync CRM client + Telegram outbox task in the exact same transaction
     upsertClientInTx(db, {
       name: order.customerName,
       phone: order.customerPhone,
@@ -440,8 +489,18 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
       live: true,
     });
 
+    enqueueOutboxTaskInTx(db, {
+      eventType: "order.created",
+      destination: "telegram",
+      entityId: order.id,
+      nowIso: order.createdAt,
+    });
+
     return order;
   });
+
+  nudgeOutboxWorker();
+  return savedOrder;
 }
 
 /**

@@ -1,4 +1,12 @@
 import { MAX_HISTORY_MESSAGES, MAX_MESSAGE_CHARS } from "./attachments";
+import {
+  AIAbortError,
+  AIChannelDisabledError,
+  AIGuardrailError,
+  AIValidationError,
+  isAbortError,
+  logSafeAIDiagnostic,
+} from "./errors";
 import type {
   AIAction,
   AIMiddleware,
@@ -14,8 +22,27 @@ export function isSafeActionHref(href: string): boolean {
   return false;
 }
 
+/**
+ * Blocks unused/unapproved privileged channels (such as `admin`) fail-closed unless
+ * explicitly enabled by server configuration.
+ */
+export const channelAccessMiddleware: AIMiddleware = {
+  name: "channel-access",
+  required: true,
+  beforeRun(state) {
+    if (
+      state.context.channel === "admin" &&
+      state.context.metadata?.allowAdminChannel !== true
+    ) {
+      throw new AIChannelDisabledError("admin");
+    }
+    return state;
+  },
+};
+
 export const inputNormalizationMiddleware: AIMiddleware = {
   name: "input-normalization",
+  required: true,
   beforeRun(state) {
     return {
       ...state,
@@ -41,6 +68,7 @@ export function stripMarkdown(text: string): string {
 
 export const plainTextReplyMiddleware: AIMiddleware = {
   name: "plain-text-reply",
+  required: false,
   afterRun(response) {
     return { ...response, reply: stripMarkdown(response.reply) };
   },
@@ -48,6 +76,7 @@ export const plainTextReplyMiddleware: AIMiddleware = {
 
 export const actionDedupeMiddleware: AIMiddleware = {
   name: "action-dedupe",
+  required: true,
   afterRun(response) {
     const seen = new Set<string>();
     const uniqueActions: AIAction[] = [];
@@ -81,13 +110,17 @@ export const actionDedupeMiddleware: AIMiddleware = {
 
 export const telemetryMiddleware: AIMiddleware = {
   name: "telemetry",
+  required: false,
   afterRun(response, state) {
     if (process.env.AI_DEBUG === "1") {
+      // Log strictly non-PII operational metadata (never message or document contents)
       console.info("[ai-core:trace]", {
         channel: state.context.channel,
         locale: state.context.locale,
         provider: response.provider,
         model: response.model,
+        mode: response.mode,
+        degradedReason: response.degradedReason,
         tools: response.toolTraces,
       });
     }
@@ -96,11 +129,36 @@ export const telemetryMiddleware: AIMiddleware = {
 };
 
 export const defaultMiddlewares: AIMiddleware[] = [
+  channelAccessMiddleware,
   inputNormalizationMiddleware,
   plainTextReplyMiddleware,
   actionDedupeMiddleware,
   telemetryMiddleware,
 ];
+
+function rethrowIfRequiredOrSystem(
+  stage: "before" | "after",
+  mw: AIMiddleware,
+  error: unknown
+): void {
+  if (isAbortError(error)) {
+    throw error instanceof AIAbortError ? error : new AIAbortError();
+  }
+  if (error instanceof AIGuardrailError || error instanceof AIValidationError) {
+    throw error;
+  }
+  logSafeAIDiagnostic(`middleware:${stage}:${mw.name}`, error, {
+    required: Boolean(mw.required),
+  });
+  if (mw.required) {
+    throw new AIGuardrailError(
+      mw.name,
+      "required_middleware_failed",
+      503,
+      `Required middleware "${mw.name}" failed during ${stage}Run`
+    );
+  }
+}
 
 export async function runBeforeMiddlewares(
   middlewares: AIMiddleware[],
@@ -113,7 +171,7 @@ export async function runBeforeMiddlewares(
       const next = await mw.beforeRun(current);
       if (next) current = next;
     } catch (error) {
-      console.error(`[ai-core:middleware:before:${mw.name}]`, error);
+      rethrowIfRequiredOrSystem("before", mw, error);
     }
   }
   return current;
@@ -131,7 +189,7 @@ export async function runAfterMiddlewares(
       const next = await mw.afterRun(current, state);
       if (next) current = next;
     } catch (error) {
-      console.error(`[ai-core:middleware:after:${mw.name}]`, error);
+      rethrowIfRequiredOrSystem("after", mw, error);
     }
   }
   return current;

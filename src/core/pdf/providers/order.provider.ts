@@ -1,4 +1,8 @@
-import { sumMonetaryLines } from "@/lib/currency";
+import {
+  groupMonetaryLinesByCurrency,
+  type CurrencyBucketTotal,
+} from "@/lib/currency";
+import { majorToMinor, MINOR_FACTOR } from "@/lib/invoices/money";
 import { getOrderById, type OrderChannel, type OrderStatus } from "@/lib/orders";
 import { PdfError } from "../errors";
 import { hasMixedCurrencies } from "../formatters";
@@ -36,6 +40,7 @@ export type OrderPdfData = {
   /** Present ONLY when `options.showPrices && options.showTotal`. */
   total?: number;
   currency?: string;
+  totalsByCurrency?: CurrencyBucketTotal[];
   mixedCurrencies?: boolean;
 };
 
@@ -57,8 +62,10 @@ export async function loadOrderPdfData(
     };
 
     if (options.showPrices) {
-      base.unitPrice = item.price;
-      base.lineTotal = item.price * item.qty;
+      const unitMinor = majorToMinor(Number(item.price) || 0);
+      const lineMinor = Number(BigInt(unitMinor) * BigInt(item.qty));
+      base.unitPrice = unitMinor / MINOR_FACTOR;
+      base.lineTotal = lineMinor / MINOR_FACTOR;
       base.currency = item.currency;
     }
 
@@ -85,10 +92,22 @@ export async function loadOrderPdfData(
   }
 
   if (options.showPrices && options.showTotal) {
-    const summary = sumMonetaryLines(order.items);
-    data.total = order.items.length > 0 ? summary.total : order.total;
-    data.currency = order.items.length > 0 ? summary.currency : order.currency;
-    data.mixedCurrencies = hasMixedCurrencies(order.items);
+    if (order.items.length === 0) {
+      data.total = order.total;
+      data.currency = order.currency;
+      data.mixedCurrencies = false;
+    } else {
+      const buckets = groupMonetaryLinesByCurrency(order.items);
+      data.totalsByCurrency = buckets;
+      data.mixedCurrencies = hasMixedCurrencies(order.items);
+      if (buckets.length === 1) {
+        data.total = buckets[0].total;
+        data.currency = order.items[0].currency || buckets[0].symbol;
+      } else {
+        data.total = order.total;
+        data.currency = order.currency;
+      }
+    }
   }
 
   return {

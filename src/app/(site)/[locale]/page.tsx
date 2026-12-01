@@ -7,7 +7,8 @@ import { Container } from "@/components/ui/Container";
 import { Reveal } from "@/components/ui/Reveal";
 import { SectionHeading } from "@/components/ui/SectionHeading";
 import { getDictionary, isLocale } from "@/lib/i18n";
-import { getActiveProducts } from "@/lib/products";
+import { logger } from "@/lib/observability/logger";
+import { getActiveProducts, type Product } from "@/lib/products";
 import { site } from "@/lib/site";
 
 export const dynamic = "force-dynamic";
@@ -20,7 +21,18 @@ export default async function HomePage({ params }: Props) {
   const { locale } = await params;
   if (!isLocale(locale)) notFound();
   const dict = getDictionary(locale);
-  const products = (await getActiveProducts()).slice(0, 4);
+  let products: Product[] = [];
+  try {
+    products = (await getActiveProducts()).slice(0, 4);
+  } catch (error) {
+    logger.error({
+      module: "ssr",
+      operation: "home:load_featured_products",
+      status: "degraded",
+      errorCode: "db_unavailable",
+      errorMessage: error instanceof Error ? error.name : "db_error",
+    });
+  }
 
   return (
     <>

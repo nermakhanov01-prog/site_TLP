@@ -1,17 +1,21 @@
-import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
-import { enforceRateLimit } from "@/lib/http";
+import { NextRequest } from "next/server";
+import { apiJsonOk, runApiRoute } from "@/lib/api/handler";
 import { getLeads } from "@/lib/leads";
 
 export async function GET(request: NextRequest) {
-  const limited = enforceRateLimit(request, "admin-leads-read", 120, 60_000);
-  if (limited) return limited;
-
-  const ok = await isAdminAuthenticated(request);
-  if (!ok) {
-    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  }
-  return NextResponse.json(await getLeads(), {
-    headers: { "Cache-Control": "no-store" },
-  });
+  return runApiRoute(
+    request,
+    {
+      routeName: "api/leads:GET",
+      rateLimit: {
+        prefix: "admin-leads-read",
+        limit: 120,
+        windowMs: 60_000,
+      },
+      requireAdmin: true,
+    },
+    async ({ requestId }) => {
+      return apiJsonOk(await getLeads(), 200, { requestId });
+    }
+  );
 }

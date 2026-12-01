@@ -5,6 +5,14 @@ import type { AIContext, AILocale, AnyAITool } from "../types";
 
 export type PromptModule = {
   id: string;
+  /**
+   * Required prompt modules (guardrails, persona, attachment security, critical catalog)
+   * fail closed: if they throw or produce an empty block (unless `allowEmpty: true`),
+   * `PromptBuilder.build()` aborts instead of sending an unconstrained prompt to the LLM.
+   */
+  required?: boolean;
+  /** Permits returning null/empty string for a required module when legitimately not applicable (e.g. no tools). */
+  allowEmpty?: boolean;
   render: (
     context: AIContext,
     tools: AnyAITool[]
@@ -34,11 +42,13 @@ export function basePersonaBlock(locale: AILocale): string {
 
 export const personaPromptModule: PromptModule = {
   id: "persona",
+  required: true,
   render: (context) => basePersonaBlock(context.locale),
 };
 
 export const legalGuardrailsModule: PromptModule = {
   id: "legal-guardrails",
+  required: true,
   render: (context) => {
     if (context.locale === "kk") {
       return [
@@ -46,6 +56,7 @@ export const legalGuardrailsModule: PromptModule = {
         "- Қарызды 100% есептен шығаруға немесе сот шешіміне кепілдік берме.",
         "- Құқыққа қатысы жоқ сұрақ болса, сыпайы түрде заң көмегі мен қарыз тақырыбына қайтар.",
         "- Бағалар мен қызметтерді ойдан шығарма — тек каталогтағы нақты деректерді қолдан.",
+        "- Өтінім немесе тапсырыс сәтті тіркелді деп ТЕК құрал (tool) нақты сақтауды және ID-ді растағанда ғана айт.",
       ].join("\n");
     }
 
@@ -54,12 +65,14 @@ export const legalGuardrailsModule: PromptModule = {
       "- Не обещай списания долгов на 100% и не давай гарантий решения суда.",
       "- Если вопрос не по праву — вежливо верни разговор к теме долгов и юридической помощи.",
       "- Не выдумывай тарифы и услуги — опирайся только на актуальный каталог компании.",
+      "- Сообщай об успешном создании заявки или заказа ТОЛЬКО если инструмент подтвердил сохранение (submitted: true / created: true) и вернул ID.",
     ].join("\n");
   },
 };
 
 export const companyContactsModule: PromptModule = {
   id: "company-contacts",
+  required: true,
   render: (context) => {
     const quizPath = `/${context.locale}/quiz`;
     const shopPath = `/${context.locale}/shop`;
@@ -81,31 +94,34 @@ export const companyContactsModule: PromptModule = {
 
 export const catalogSnapshotModule: PromptModule = {
   id: "catalog-snapshot",
+  required: true,
   async render(context) {
-    try {
-      const products = await loadActiveCatalog();
-      if (products.length === 0) return null;
-
-      const kk = context.locale === "kk";
-      const lines = products.map((p) => {
-        const typeLabel = kk
-          ? p.type === "product"
-            ? "цифрлық өнім"
-            : "қызмет"
-          : p.type === "product"
-            ? "цифровой продукт"
-            : "услуга";
-        return `- [${p.id}] ${p.title} (${formatPrice(p.price, p.currency)}, ${typeLabel})`;
-      });
-
-      const header = kk
-        ? "Ағымдағы қызмет пакеттері (ID, атауы, бағасы):"
-        : "Актуальные пакеты услуг и продукты (ID, название, цена):";
-
-      return `${header}\n${lines.join("\n")}`;
-    } catch {
-      return null;
+    // Critical catalog snapshot: let storage errors propagate (fail-closed)
+    // instead of sending a prompt without catalog data to the LLM.
+    const products = await loadActiveCatalog();
+    const kk = context.locale === "kk";
+    if (products.length === 0) {
+      return kk
+        ? `Қызмет пакеттері каталогы қазір бос. Бағаларды ойдан шығарма — клиентті /${context.locale}/shop бетіне немесе заңгерге бағытта.`
+        : `Каталог пакетов услуг сейчас пуст. Не выдумывай цены — направь клиента на /${context.locale}/shop или к юристу.`;
     }
+
+    const lines = products.map((p) => {
+      const typeLabel = kk
+        ? p.type === "product"
+          ? "цифрлық өнім"
+          : "қызмет"
+        : p.type === "product"
+          ? "цифровой продукт"
+          : "услуга";
+      return `- [${p.id}] ${p.title} (${formatPrice(p.price, p.currency)}, ${typeLabel})`;
+    });
+
+    const header = kk
+      ? "Ағымдағы қызмет пакеттері (ID, атауы, бағасы):"
+      : "Актуальные пакеты услуг и продукты (ID, название, цена):";
+
+    return `${header}\n${lines.join("\n")}`;
   },
 };
 
@@ -115,6 +131,8 @@ export const catalogSnapshotModule: PromptModule = {
  */
 export const channelAndToolsModule: PromptModule = {
   id: "channel-and-tools",
+  required: true,
+  allowEmpty: true,
   render(context, tools) {
     if (tools.length === 0) return null;
 
@@ -141,6 +159,7 @@ export const channelAndToolsModule: PromptModule = {
 
 export const attachmentsGuidelinesModule: PromptModule = {
   id: "attachments",
+  required: true,
   render: (context) => {
     if (context.locale === "kk") {
       return [

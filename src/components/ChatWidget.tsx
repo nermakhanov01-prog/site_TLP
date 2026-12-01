@@ -8,66 +8,25 @@ import {
   findDocumentFormat,
   MAX_ATTACHMENTS,
   MAX_DOCUMENT_BYTES,
-  MAX_HISTORY_DATA_CHARS,
-  MAX_HISTORY_IMAGES,
-  MAX_HISTORY_MESSAGES,
-  MAX_HISTORY_TEXT_ATTACHMENTS,
   MAX_IMAGE_BYTES,
   MAX_MESSAGE_CHARS,
   MAX_TEXT_ATTACHMENT_CHARS,
 } from "@/core/ai/limits";
+import type { AIDegradedReason, AIMode } from "@/core/ai/types";
 import { Dictionary } from "@/lib/i18n";
 import { generateSecureId } from "@/lib/id";
 import { Locale, site } from "@/lib/site";
-
-type AttachmentKind = "image" | "text" | "document";
-
-type Attachment = {
-  id: string;
-  name: string;
-  mime: string;
-  kind: AttachmentKind;
-  data: string;
-  previewUrl?: string;
-};
-
-/** Text that the server extracted from a PDF/DOCX; kept to answer follow-up questions. */
-type ProcessedDoc = {
-  name: string;
-  mime: string;
-  text: string;
-  pages?: number;
-  scanned?: boolean;
-  error?: string;
-};
-
-type MsgAttachment = {
-  name: string;
-  mime: string;
-  kind: AttachmentKind;
-  previewUrl?: string;
-  /** Image data URL or file text, resent in history so the AI keeps seeing it */
-  data?: string;
-};
-
-type MsgAction = {
-  id: string;
-  label: string;
-  href: string;
-  external?: boolean;
-  variant?: "primary" | "outline";
-};
-
-type Msg = {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  attachments?: MsgAttachment[];
-  docs?: ProcessedDoc[];
-  actions?: MsgAction[];
-  /** Error / rate-limit notices: shown to the user but never sent to the AI as history */
-  transient?: boolean;
-};
+import {
+  buildConfirmedHistory,
+  createPendingUserMessage,
+  markMessageFailed,
+  markMessageSendingForRetry,
+  markMessageSentWithReply,
+  type ChatDraftAttachment as Attachment,
+  type ChatMsg as Msg,
+  type ChatMsgAction as MsgAction,
+  type ChatProcessedDoc as ProcessedDoc,
+} from "./chat-state";
 
 type Props = {
   locale: Locale;
@@ -247,58 +206,34 @@ async function readAttachment(file: File): Promise<ReadResult> {
   };
 }
 
-type HistoryAttachment = {
-  name: string;
-  mime: string;
-  kind: "image" | "text";
-  data: string;
-};
+const VALID_AI_MODES = new Set<AIMode>([
+  "ai_available",
+  "ai_unavailable",
+  "autoresponder_limited",
+  "document_analysis_unavailable",
+  "document_processing_error",
+]);
 
-/** Builds the history payload, including the files the assistant already received. */
-function buildHistory(list: Msg[]) {
-  const recent = list
-    .filter((m) => m.id !== "welcome" && !m.transient)
-    .slice(-MAX_HISTORY_MESSAGES);
-  let imagesLeft = MAX_HISTORY_IMAGES;
-  let textsLeft = MAX_HISTORY_TEXT_ATTACHMENTS;
-  let charsLeft = MAX_HISTORY_DATA_CHARS;
-  const out: Array<{
-    role: "user" | "assistant";
-    content: string;
-    attachments?: HistoryAttachment[];
-  }> = [];
-
-  for (let i = recent.length - 1; i >= 0; i--) {
-    const m = recent[i];
-    const attachments: HistoryAttachment[] = [];
-    if (m.role === "user") {
-      for (const a of m.attachments ?? []) {
-        if (!a.data) continue;
-        if (a.kind === "image") {
-          if (imagesLeft > 0 && a.data.length <= charsLeft) {
-            imagesLeft -= 1;
-            charsLeft -= a.data.length;
-            attachments.push({ name: a.name, mime: a.mime, kind: "image", data: a.data });
-          }
-        } else if (a.kind === "text" && textsLeft > 0) {
-          textsLeft -= 1;
-          attachments.push({ name: a.name, mime: a.mime, kind: "text", data: a.data });
-        }
-      }
-      for (const d of m.docs ?? []) {
-        if (d.text && textsLeft > 0) {
-          textsLeft -= 1;
-          attachments.push({ name: d.name, mime: d.mime, kind: "text", data: d.text });
-        }
-      }
-    }
-    out.unshift({
-      role: m.role,
-      content: m.content,
-      ...(attachments.length > 0 ? { attachments } : {}),
-    });
+function parseAIMode(raw: unknown): AIMode | undefined {
+  if (typeof raw === "string" && VALID_AI_MODES.has(raw as AIMode)) {
+    return raw as AIMode;
   }
-  return out;
+  return undefined;
+}
+
+function getModeLabel(mode: AIMode | undefined, dict: Dictionary): string | null {
+  switch (mode) {
+    case "ai_unavailable":
+      return dict.chat.modeAiUnavailable;
+    case "autoresponder_limited":
+      return dict.chat.modeAutoresponderLimited;
+    case "document_analysis_unavailable":
+      return dict.chat.modeDocAnalysisUnavailable;
+    case "document_processing_error":
+      return dict.chat.modeDocProcessingError;
+    default:
+      return null;
+  }
 }
 
 export function ChatWidget({ locale, dict }: Props) {
@@ -317,6 +252,8 @@ export function ChatWidget({ locale, dict }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const booted = useRef(false);
   const sendingRef = useRef(false);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const abortReasonRef = useRef<"user" | "timeout" | "unmount" | null>(null);
   const sessionIdRef = useRef<string>("");
   const resizeRef = useRef<{
     mode: "width" | "height" | "both";
@@ -325,6 +262,19 @@ export function ChatWidget({ locale, dict }: Props) {
     startW: number;
     startH: number;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (activeControllerRef.current) {
+        abortReasonRef.current = "unmount";
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+      }
+      if (noticeTimer.current) {
+        clearTimeout(noticeTimer.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     sessionIdRef.current = getOrCreateChatSessionId();
@@ -485,38 +435,69 @@ export function ChatWidget({ locale, dict }: Props) {
     void addFiles(Array.from(e.dataTransfer.files));
   }
 
-  async function sendMessage(textRaw: string) {
-    const text = textRaw.trim();
-    if ((!text && attachments.length === 0) || loading || sendingRef.current) {
-      return;
+  function cancelActiveRequest() {
+    if (!activeControllerRef.current) return;
+    abortReasonRef.current = "user";
+    activeControllerRef.current.abort();
+  }
+
+  function restoreFailedDraft(msgId: string) {
+    if (loading || sendingRef.current) return;
+    const failedMsg = messages.find((m) => m.id === msgId && m.status === "failed");
+    if (!failedMsg?.retryPayload) return;
+    const { text, attachments: savedAttachments } = failedMsg.retryPayload;
+    if (text) {
+      setInput((current) => (current ? current : text));
     }
+    if (savedAttachments.length > 0) {
+      setAttachments((prev) => {
+        const merged = [...savedAttachments, ...prev];
+        return merged.slice(0, MAX_ATTACHMENTS);
+      });
+    }
+    setMessages((prev) => prev.filter((m) => m.id !== msgId));
+  }
+
+  async function dispatchMessage(options: {
+    text: string;
+    attachments: Attachment[];
+    retryMsgId?: string;
+    turnId: string;
+    turnTimestampMs: number;
+  }) {
+    if (loading || sendingRef.current) return;
+    const { text, attachments: currentAttachments, retryMsgId, turnId, turnTimestampMs } =
+      options;
+    if (!text && currentAttachments.length === 0) return;
 
     sendingRef.current = true;
-    const currentAttachments = attachments;
-    const userMsg: Msg = {
-      id: `u-${Date.now()}`,
-      role: "user",
-      content: text || dict.chat.attachedFiles,
-      attachments: currentAttachments.map((a) => ({
-        name: a.name,
-        mime: a.mime,
-        kind: a.kind,
-        previewUrl: a.previewUrl,
-        // PDF/DOCX stay out of memory: their extracted text comes back from the server
-        data: a.kind === "document" ? undefined : a.data,
-      })),
-    };
-    const next = [...messages, userMsg];
-    setMessages(next);
-    setInput("");
-    setAttachments([]);
+    const msgId = retryMsgId || `u-${generateSecureId()}`;
+    const historySnapshot = buildConfirmedHistory(messages);
+
+    if (retryMsgId) {
+      setMessages((prev) => markMessageSendingForRetry(prev, retryMsgId));
+    } else {
+      const userMsg = createPendingUserMessage({
+        id: msgId,
+        text,
+        fallbackLabel: dict.chat.attachedFiles,
+        attachments: currentAttachments,
+        turnId,
+        turnTimestampMs,
+      });
+      setMessages((prev) => [...prev, userMsg]);
+      setInput("");
+      setAttachments([]);
+    }
     setLoading(true);
 
     const controller = new AbortController();
-    const requestTimer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    const restoreInput = () => {
-      if (text) setInput((current) => current || text);
-    };
+    activeControllerRef.current = controller;
+    abortReasonRef.current = null;
+    const requestTimer = setTimeout(() => {
+      abortReasonRef.current = "timeout";
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
 
     try {
       const res = await fetch("/api/chat", {
@@ -526,6 +507,8 @@ export function ChatWidget({ locale, dict }: Props) {
         body: JSON.stringify({
           locale,
           sessionId: sessionIdRef.current || getOrCreateChatSessionId(),
+          turnId,
+          turnTimestampMs,
           message: text,
           attachments: currentAttachments.map((a) => ({
             name: a.name,
@@ -533,87 +516,135 @@ export function ChatWidget({ locale, dict }: Props) {
             kind: a.kind,
             data: a.data,
           })),
-          messages: buildHistory(next.slice(0, -1)),
+          messages: historySnapshot,
         }),
       });
       const data = await res.json().catch(() => ({}));
       const succeeded = res.ok && Boolean(data.reply);
-      const reply =
-        res.status === 429
-          ? dict.chat.rateLimited
-          : succeeded
-            ? String(data.reply)
-            : dict.chat.error;
-      if (!succeeded) restoreInput();
-      const actions: MsgAction[] =
-        res.ok && Array.isArray(data.actions)
-          ? data.actions
-              .filter(
-                (a: unknown): a is MsgAction =>
-                  Boolean(
-                    a &&
-                      typeof a === "object" &&
-                      typeof (a as MsgAction).label === "string" &&
-                      typeof (a as MsgAction).href === "string" &&
-                      (((a as MsgAction).href.startsWith("/") &&
-                        !(a as MsgAction).href.startsWith("//")) ||
-                        (a as MsgAction).href.startsWith("https://") ||
-                        (a as MsgAction).href.startsWith("tel:"))
-                  )
-              )
-              .slice(0, 4)
-          : [];
-      const docs: ProcessedDoc[] =
-        res.ok && Array.isArray(data.documents)
-          ? data.documents
-              .filter(
-                (d: unknown): d is ProcessedDoc =>
-                  Boolean(
-                    d &&
-                      typeof d === "object" &&
-                      typeof (d as ProcessedDoc).name === "string" &&
-                      typeof (d as ProcessedDoc).text === "string"
-                  )
-              )
-              .slice(0, MAX_ATTACHMENTS)
-              .map((d: ProcessedDoc) => ({
-                name: d.name,
-                mime: typeof d.mime === "string" ? d.mime : "",
-                text: d.text.slice(0, MAX_TEXT_ATTACHMENT_CHARS),
-                pages: typeof d.pages === "number" ? d.pages : undefined,
-                scanned: d.scanned === true,
-                error: typeof d.error === "string" ? d.error : undefined,
-              }))
-          : [];
-      setMessages((prev) => [
-        // The user's message keeps the extracted document text for follow-up questions
-        ...prev.map((m) =>
-          m.id === userMsg.id && docs.length > 0 ? { ...m, docs } : m
-        ),
-        {
-          id: `a-${Date.now()}`,
-          role: "assistant",
-          content: reply,
+
+      if (!succeeded) {
+        const retryAfterRaw =
+          typeof data.retryAfterSec === "number"
+            ? data.retryAfterSec
+            : Number(res.headers.get("retry-after") || 0);
+        const errorText =
+          res.status === 429
+            ? retryAfterRaw > 0
+              ? `${dict.chat.rateLimited} (${Math.ceil(retryAfterRaw)} с.)`
+              : dict.chat.rateLimited
+            : typeof data.message === "string" && data.message.trim()
+              ? data.message.trim()
+              : dict.chat.error;
+
+        setMessages((prev) => markMessageFailed(prev, msgId, errorText));
+        return;
+      }
+
+      const actions: MsgAction[] = Array.isArray(data.actions)
+        ? data.actions
+            .filter(
+              (a: unknown): a is MsgAction =>
+                Boolean(
+                  a &&
+                    typeof a === "object" &&
+                    typeof (a as MsgAction).label === "string" &&
+                    typeof (a as MsgAction).href === "string" &&
+                    (((a as MsgAction).href.startsWith("/") &&
+                      !(a as MsgAction).href.startsWith("//")) ||
+                      (a as MsgAction).href.startsWith("https://") ||
+                      (a as MsgAction).href.startsWith("tel:"))
+                )
+            )
+            .slice(0, 4)
+        : [];
+      const docs: ProcessedDoc[] = Array.isArray(data.documents)
+        ? data.documents
+            .filter(
+              (d: unknown): d is ProcessedDoc =>
+                Boolean(
+                  d &&
+                    typeof d === "object" &&
+                    typeof (d as ProcessedDoc).name === "string" &&
+                    typeof (d as ProcessedDoc).text === "string"
+                )
+            )
+            .slice(0, MAX_ATTACHMENTS)
+            .map((d: ProcessedDoc) => ({
+              name: d.name,
+              mime: typeof d.mime === "string" ? d.mime : "",
+              text: d.text.slice(0, MAX_TEXT_ATTACHMENT_CHARS),
+              pages: typeof d.pages === "number" ? d.pages : undefined,
+              scanned: d.scanned === true,
+              error: typeof d.error === "string" ? d.error : undefined,
+            }))
+        : [];
+
+      const mode = parseAIMode(data.mode);
+      const isFallback = data.isFallback === true;
+      const degradedReason =
+        typeof data.degradedReason === "string"
+          ? (data.degradedReason as AIDegradedReason)
+          : undefined;
+      const responseNotice =
+        typeof data.notice === "string" && data.notice.trim()
+          ? data.notice.trim()
+          : undefined;
+
+      setMessages((prev) =>
+        markMessageSentWithReply(prev, msgId, docs, {
+          id: `a-${generateSecureId()}`,
+          content: String(data.reply),
           actions: actions.length > 0 ? actions : undefined,
-          ...(succeeded ? {} : { transient: true }),
-        },
-      ]);
+          mode,
+          isFallback,
+          degradedReason,
+          notice: responseNotice,
+        })
+      );
     } catch {
-      restoreInput();
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: "assistant",
-          content: dict.chat.error,
-          transient: true,
-        },
-      ]);
+      if (abortReasonRef.current === "unmount") return;
+      const errorText =
+        abortReasonRef.current === "user"
+          ? dict.chat.cancelled
+          : abortReasonRef.current === "timeout"
+            ? dict.chat.timeoutError
+            : dict.chat.networkError;
+      setMessages((prev) => markMessageFailed(prev, msgId, errorText));
     } finally {
       clearTimeout(requestTimer);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+      }
+      abortReasonRef.current = null;
       sendingRef.current = false;
       setLoading(false);
     }
+  }
+
+  async function sendMessage(textRaw: string) {
+    const text = textRaw.trim();
+    if ((!text && attachments.length === 0) || loading || sendingRef.current) {
+      return;
+    }
+    await dispatchMessage({
+      text,
+      attachments,
+      turnId: generateSecureId("t-"),
+      turnTimestampMs: Date.now(),
+    });
+  }
+
+  async function retryMessage(msgId: string) {
+    if (loading || sendingRef.current) return;
+    const failedMsg = messages.find((m) => m.id === msgId && m.status === "failed");
+    if (!failedMsg?.retryPayload) return;
+    await dispatchMessage({
+      text: failedMsg.retryPayload.text,
+      attachments: failedMsg.retryPayload.attachments,
+      retryMsgId: msgId,
+      turnId: failedMsg.retryPayload.turnId,
+      turnTimestampMs: failedMsg.retryPayload.turnTimestampMs,
+    });
   }
 
   function onSubmit(e: FormEvent) {
@@ -700,97 +731,182 @@ export function ChatWidget({ locale, dict }: Props) {
             <p className="text-center text-[10px] leading-snug text-muted">
               {dict.chat.privacyNote}
             </p>
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
-              >
+            {messages.map((msg) => {
+              const modeLabel =
+                msg.role === "assistant"
+                  ? getModeLabel(msg.mode, dict)
+                  : null;
+              const isDocError = msg.mode === "document_processing_error";
+              return (
                 <div
-                  className={`max-w-[85%] px-3.5 py-2.5 text-sm leading-relaxed ${
-                    msg.role === "user"
-                      ? "bg-navy text-white"
-                      : "border border-line bg-white text-ink"
-                  }`}
+                  key={msg.id}
+                  className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
-                  {msg.attachments && msg.attachments.length > 0 && (
-                    <div className="mb-2 space-y-2">
-                      {msg.attachments.map((a, i) =>
-                        a.previewUrl ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            key={`${msg.id}-${i}`}
-                            src={a.previewUrl}
-                            alt={a.name}
-                            className="max-h-36 max-w-full border border-white/20 object-contain"
-                          />
-                        ) : (
-                          <p
-                            key={`${msg.id}-${i}`}
-                            className="text-xs opacity-80"
-                          >
-                            {a.kind === "document" ? "📄" : "📎"} {a.name}
-                            {(() => {
-                              const doc = msg.docs?.find(
-                                (d) => d.name === a.name
-                              );
-                              if (!doc) return null;
-                              if (doc.error)
-                                return ` — ${dict.chat.fileUnreadable}`;
-                              return doc.pages
-                                ? ` · ${doc.pages} ${locale === "kk" ? "бет" : "стр."}`
-                                : null;
-                            })()}
+                  <div
+                    className={`max-w-[85%] px-3.5 py-2.5 text-sm leading-relaxed ${
+                      msg.role === "user"
+                        ? msg.status === "failed"
+                          ? "border border-red-300 bg-navy/90 text-white"
+                          : "bg-navy text-white"
+                        : "border border-line bg-white text-ink"
+                    }`}
+                  >
+                    {modeLabel && (
+                      <div
+                        className={`mb-2 border px-2 py-1 text-[11px] font-medium leading-snug ${
+                          isDocError
+                            ? "border-red-200 bg-red-50 text-red-800"
+                            : "border-amber-200 bg-amber-50 text-amber-900"
+                        }`}
+                      >
+                        {modeLabel}
+                      </div>
+                    )}
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="mb-2 space-y-2">
+                        {msg.attachments.map((a, i) =>
+                          a.previewUrl ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              key={`${msg.id}-${i}`}
+                              src={a.previewUrl}
+                              alt={a.name}
+                              className="max-h-36 max-w-full border border-white/20 object-contain"
+                            />
+                          ) : (
+                            <p
+                              key={`${msg.id}-${i}`}
+                              className="text-xs opacity-80"
+                            >
+                              {a.kind === "document" ? "📄" : "📎"} {a.name}
+                              {(() => {
+                                const doc = msg.docs?.find(
+                                  (d) => d.name === a.name
+                                );
+                                if (!doc) return null;
+                                if (doc.error)
+                                  return ` — ${dict.chat.fileUnreadable}`;
+                                return doc.pages
+                                  ? ` · ${doc.pages} ${locale === "kk" ? "бет" : "стр."}`
+                                  : null;
+                              })()}
+                            </p>
+                          )
+                        )}
+                      </div>
+                    )}
+                    <div className="whitespace-pre-line">{msg.content}</div>
+                    {msg.role === "assistant" && msg.notice && (
+                      <p
+                        role="status"
+                        className={`mt-2 border px-2 py-1.5 text-[11px] leading-snug ${
+                          isDocError
+                            ? "border-red-200 bg-red-50 text-red-800"
+                            : "border-amber-200 bg-amber-50 text-amber-900"
+                        }`}
+                      >
+                        {msg.notice}
+                      </p>
+                    )}
+                    {msg.role === "user" && msg.status && (
+                      <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px]">
+                        {msg.status === "sending" && (
+                          <span className="text-white/65">
+                            {dict.chat.statusSending}
+                          </span>
+                        )}
+                        {msg.status === "sent" && (
+                          <span className="text-white/55">
+                            {dict.chat.statusSent}
+                          </span>
+                        )}
+                        {msg.status === "failed" && (
+                          <span className="font-medium text-red-200">
+                            {dict.chat.statusFailed}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {msg.role === "user" && msg.status === "failed" && (
+                      <div className="mt-2 border-t border-white/15 pt-2 text-[11px]">
+                        {msg.errorText && (
+                          <p className="mb-2 leading-snug text-red-200">
+                            {msg.errorText}
                           </p>
-                        )
-                      )}
-                    </div>
-                  )}
-                  <div className="whitespace-pre-line">{msg.content}</div>
-                  {msg.actions && msg.actions.length > 0 && (
-                    <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-line/70 pt-2.5">
-                      {msg.actions.map((action) => {
-                        const actionClass =
-                          action.variant === "primary"
-                            ? "border border-gold bg-navy px-2.5 py-1 text-xs font-medium text-gold transition hover:bg-navy-soft"
-                            : "border border-line bg-paper px-2.5 py-1 text-xs text-navy transition hover:border-gold";
+                        )}
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void retryMessage(msg.id)}
+                            className="border border-gold bg-gold px-2.5 py-1 text-[11px] font-medium text-navy transition hover:bg-gold-light disabled:opacity-40"
+                          >
+                            {dict.chat.retry}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => restoreFailedDraft(msg.id)}
+                            className="border border-white/30 px-2.5 py-1 text-[11px] text-white/90 transition hover:border-gold hover:text-gold disabled:opacity-40"
+                          >
+                            {dict.chat.restoreDraft}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {msg.actions && msg.actions.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-line/70 pt-2.5">
+                        {msg.actions.map((action) => {
+                          const actionClass =
+                            action.variant === "primary"
+                              ? "border border-gold bg-navy px-2.5 py-1 text-xs font-medium text-gold transition hover:bg-navy-soft"
+                              : "border border-line bg-paper px-2.5 py-1 text-xs text-navy transition hover:border-gold";
 
-                        if (action.external || !action.href.startsWith("/")) {
+                          if (action.external || !action.href.startsWith("/")) {
+                            return (
+                              <a
+                                key={action.id}
+                                href={action.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={actionClass}
+                              >
+                                {action.label}
+                              </a>
+                            );
+                          }
+
                           return (
-                            <a
+                            <button
                               key={action.id}
-                              href={action.href}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                              type="button"
+                              onClick={() => {
+                                setOpen(false);
+                                router.push(action.href);
+                              }}
                               className={actionClass}
                             >
                               {action.label}
-                            </a>
+                            </button>
                           );
-                        }
-
-                        return (
-                          <button
-                            key={action.id}
-                            type="button"
-                            onClick={() => {
-                              setOpen(false);
-                              router.push(action.href);
-                            }}
-                            className={actionClass}
-                          >
-                            {action.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             {loading && (
               <div className="flex justify-start">
-                <div className="border border-line bg-white px-3.5 py-2.5 text-sm text-muted">
-                  {dict.chat.typing}
+                <div className="flex items-center gap-3 border border-line bg-white px-3.5 py-2.5 text-sm text-muted">
+                  <span>{dict.chat.typing}</span>
+                  <button
+                    type="button"
+                    onClick={cancelActiveRequest}
+                    className="border border-line px-2 py-0.5 text-[11px] text-navy transition hover:border-gold hover:text-gold-dim"
+                  >
+                    {dict.chat.cancel}
+                  </button>
                 </div>
               </div>
             )}

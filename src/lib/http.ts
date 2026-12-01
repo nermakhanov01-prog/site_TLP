@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { isPdfError } from "@/core/pdf/errors";
 import { assertSameOriginRequest } from "@/core/pdf/permissions";
+import { ApiError, generateRequestId } from "@/lib/api/errors";
+import { apiErrorResponse } from "@/lib/api/handler";
 import { clientKey, rateLimit } from "@/lib/rate-limit";
 
 export class InvalidJsonError extends Error {
@@ -53,7 +55,10 @@ export async function readJsonObject(
 }
 
 export function invalidJsonResponse() {
-  return NextResponse.json({ error: "invalid_json" }, { status: 400 });
+  return apiErrorResponse(
+    new ApiError("invalid_json", 400, "Некорректный формат JSON."),
+    generateRequestId()
+  );
 }
 
 /** CSRF guard for cookie-authenticated mutations: 403 response for cross-site requests, else `null`. */
@@ -63,7 +68,10 @@ export function rejectCrossOrigin(request: Request): NextResponse | null {
     return null;
   } catch (error) {
     if (isPdfError(error)) {
-      return NextResponse.json({ error: "forbidden" }, { status: 403 });
+      return apiErrorResponse(
+        new ApiError("forbidden", 403, error.publicMessage),
+        generateRequestId()
+      );
     }
     throw error;
   }
@@ -79,24 +87,25 @@ export function enforceRateLimit(
   const key = clientKey(request, prefix);
   const res = rateLimit(key, limit, windowMs);
   if (!res.ok) {
+    const requestId = generateRequestId();
     console.warn(
       "[security:rate_limit_exceeded]",
       JSON.stringify({
+        requestId,
         prefix,
         bucket: key,
         retryAfterSec: res.retryAfterSec,
         at: new Date().toISOString(),
       })
     );
-    return NextResponse.json(
-      { error: "rate_limited" },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(res.retryAfterSec),
-          "Cache-Control": "no-store",
-        },
-      }
+    return apiErrorResponse(
+      new ApiError(
+        "rate_limited",
+        429,
+        "Слишком много запросов. Повторите попытку позже.",
+        { retryAfterSec: res.retryAfterSec, retryable: true }
+      ),
+      requestId
     );
   }
   return null;

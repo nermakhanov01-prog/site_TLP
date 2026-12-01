@@ -20,6 +20,15 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { INVOICE_TABLES } from "./lib/invoices-schema.mjs";
 import {
+  createVerifiedPreMigrationBackup,
+  hasColumn,
+  hasMigration,
+  openDatabaseReadOnlySafe,
+  parseCliArgs,
+  snapshotCounts,
+  tableExists,
+} from "./lib/migration-utils.mjs";
+import {
   AUTH_SESSIONS_MIGRATION_ID,
   AUTH_SESSIONS_ROLLBACK_SQL,
   AUTH_SESSIONS_SCHEMA_SQL,
@@ -27,27 +36,19 @@ import {
   INVOICES_V1_IMMUTABLE_TRIGGER_SQL,
   INVOICES_V2_MIGRATION_ID,
   applyInvoicesV2InTx,
-  hasColumn,
 } from "./lib/security-schema.mjs";
 
-const args = process.argv.slice(2);
-function flag(name) {
-  return args.includes(name);
-}
-function option(name) {
-  const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : undefined;
-}
+const cli = parseCliArgs();
 
 const dbPath = path.resolve(
-  option("--db") ||
+  cli.option("--db") ||
     process.env.DATABASE_PATH?.trim() ||
     path.join(process.cwd(), "data", "turan.db")
 );
-const apply = flag("--apply");
-const rollback = flag("--rollback");
+const apply = cli.flag("--apply");
+const rollback = cli.flag("--rollback");
 const backupDir = path.resolve(
-  option("--backup-dir") ||
+  cli.option("--backup-dir") ||
     process.env.BACKUP_DIR?.trim() ||
     path.join(path.dirname(dbPath), "backups")
 );
@@ -67,32 +68,6 @@ function log(message) {
 function fail(message) {
   console.error(`ERROR: ${message}`);
   process.exit(1);
-}
-
-function tableExists(db, name) {
-  return Boolean(
-    db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(name)
-  );
-}
-
-function hasMigration(db, id) {
-  if (!tableExists(db, "schema_migrations")) return false;
-  return Boolean(
-    db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(id)
-  );
-}
-
-function countRows(db, table) {
-  if (!tableExists(db, table)) return null;
-  return db.prepare(`SELECT COUNT(*) AS c FROM "${table}"`).get().c;
-}
-
-function snapshotCounts(db, tables) {
-  const out = {};
-  for (const t of tables) out[t] = countRows(db, t);
-  return out;
 }
 
 function describeState(db) {
@@ -116,32 +91,11 @@ function describeState(db) {
 }
 
 async function makeBackup(db) {
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const target = path.join(
+  return createVerifiedPreMigrationBackup(
+    db,
     backupDir,
-    `pre-security-${rollback ? "rollback-" : ""}${stamp}.db`
+    `pre-security${rollback ? "-rollback" : ""}`
   );
-  const tmp = `${target}.tmp`;
-  await db.backup(tmp);
-  const check = new Database(tmp);
-  try {
-    check.pragma("journal_mode = DELETE");
-    const rows = check.pragma("integrity_check");
-    const ok = rows.length === 1 && rows[0].integrity_check === "ok";
-    if (!ok) throw new Error("Backup integrity_check failed");
-  } finally {
-    check.close();
-  }
-  for (const suffix of ["-wal", "-shm"]) {
-    try {
-      fs.unlinkSync(`${tmp}${suffix}`);
-    } catch {
-      // ignore
-    }
-  }
-  fs.renameSync(tmp, target);
-  return target;
 }
 
 function assertNotProductionWithoutConfirmation() {
@@ -162,7 +116,8 @@ async function main() {
   log(`Mode: ${apply ? (rollback ? "ROLLBACK (apply)" : "APPLY") : "DRY RUN (no changes)"}`);
 
   if (!apply) {
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const handle = openDatabaseReadOnlySafe(dbPath);
+    const db = handle.db;
     try {
       const state = describeState(db);
       log(`Migration ${AUTH_SESSIONS_MIGRATION_ID} applied: ${state.authApplied ? "yes" : "no"}`);
@@ -187,7 +142,7 @@ async function main() {
       }
       log("\nDry run only. Re-run with --apply to execute.");
     } finally {
-      db.close();
+      handle.close();
     }
     return;
   }

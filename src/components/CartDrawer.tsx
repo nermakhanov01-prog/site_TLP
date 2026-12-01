@@ -32,6 +32,8 @@ export function CartDrawer({ locale, dict }: Props) {
     clearUnavailableNotice,
     limitNotice,
     clearLimitNotice,
+    catalogStatus,
+    refreshCatalog,
   } = useCart();
   const [checkoutChannel, setCheckoutChannel] = useState<OrderChannel | null>(
     null
@@ -110,6 +112,25 @@ export function CartDrawer({ locale, dict }: Props) {
           </div>
 
           <div className="flex-1 overflow-y-auto px-5 py-4">
+            {catalogStatus === "stale" && items.length > 0 && (
+              <div
+                role="alert"
+                className="mb-4 border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+              >
+                <p>
+                  {locale === "kk"
+                    ? "Каталогқа қосылу мүмкін болмады — көрсетілген бағалар мен қолжетімділік тексерілмеген."
+                    : "Не удалось связаться с каталогом — актуальность указанных цен и доступность услуг не проверены."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshCatalog()}
+                  className="mt-1.5 font-medium underline"
+                >
+                  {locale === "kk" ? "Бағаларды тексеру" : "Проверить цены"}
+                </button>
+              </div>
+            )}
             {unavailableNotice && (
               <p className="mb-4 border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                 {dict.cart.unavailable}

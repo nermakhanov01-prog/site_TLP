@@ -6,6 +6,8 @@ import { invoiceApi, InvoiceApiError } from "@/components/invoices/api";
 import { CompanySettingsPanel } from "@/components/invoices/CompanySettingsPanel";
 import type { InvoicePrefill } from "@/components/invoices/InvoiceEditor";
 import { InvoicesTab, type InvoicesIntent } from "@/components/invoices/InvoicesTab";
+import { IntegrationsTab } from "@/components/IntegrationsTab";
+import { SystemHealthTab } from "@/components/SystemHealthTab";
 import {
   PdfDialog,
   type PdfDialogSource,
@@ -16,6 +18,15 @@ import {
 } from "@/core/pdf/limits";
 import type { PdfTemplateId } from "@/core/pdf/types";
 import type { ClientWithStats } from "@/lib/clients";
+import {
+  createInitialResourceState,
+  formatErrorWithRequestId,
+  parseApiErrorResponse,
+  parseNetworkError,
+  reduceResourceError,
+  reduceResourceSuccess,
+  type ResourceState,
+} from "@/lib/api/client";
 import {
   CURRENCIES,
   DisplayCurrency,
@@ -48,6 +59,8 @@ type Tab =
   | "clients"
   | "products"
   | "invoices"
+  | "integrations"
+  | "system"
   | "settings";
 
 const STATUS_LABELS: Record<OrderStatus, string> = {
@@ -118,19 +131,101 @@ function buildClientWhatsAppUrl(client: ClientWithStats) {
 }
 
 function deliveryLabel(delivery: Lead["delivery"]) {
-  if (delivery === "bitrix") return "Bitrix24 + CRM";
-  if (delivery === "bitrix_failed") return "Ошибка Bitrix · сохранено в CRM";
-  return "Локально в CRM";
+  if (delivery === "delivered" || delivery === "bitrix") {
+    return "Доставлено в Bitrix24";
+  }
+  if (delivery === "pending") return "В очереди Bitrix24";
+  if (delivery === "processing") return "Отправляется в Bitrix24…";
+  if (delivery === "retry_scheduled") return "Ожидает повтора Bitrix24";
+  if (delivery === "configuration_required") {
+    return "Bitrix24 не настроен (сохранено локально)";
+  }
+  if (delivery === "delivery_unknown") {
+    return "Bitrix24: требуется сверка";
+  }
+  if (delivery === "failed" || delivery === "bitrix_failed") {
+    return "Ошибка доставки в Bitrix24 · сохранено локально";
+  }
+  return "Сохранено локально (без отправки в Bitrix24)";
+}
+
+function ResourceErrorView({
+  state,
+  onRetry,
+}: {
+  state: ResourceState<unknown>;
+  onRetry: () => void;
+}) {
+  if (!state.error) return null;
+  const text = formatErrorWithRequestId({
+    message: state.error.message,
+    requestId: state.error.requestId,
+  });
+
+  if (state.status === "stale") {
+    return (
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+      >
+        <span>
+          Показаны ранее загруженные данные (актуальность не подтверждена): {text}
+        </span>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="border border-amber-400 bg-white px-3 py-1 text-xs font-medium text-navy hover:border-navy"
+        >
+          Повторить
+        </button>
+      </div>
+    );
+  }
+
+  if (state.status === "error" || state.status === "forbidden") {
+    return (
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-3 border border-red-200 bg-red-50 px-4 py-4 text-sm text-red-800"
+      >
+        <span>{text}</span>
+        {state.status === "error" && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100"
+          >
+            Повторить
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return null;
 }
 
 export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
   const [authed, setAuthed] = useState(initiallyAuthed);
   const [password, setPassword] = useState("");
   const [tab, setTab] = useState<Tab>("orders");
-  const [products, setProducts] = useState<Product[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [leads, setLeads] = useState<Lead[]>([]);
-  const [clients, setClients] = useState<ClientWithStats[]>([]);
+  const [productsState, setProductsState] = useState<ResourceState<Product[]>>(
+    () => createInitialResourceState<Product[]>([])
+  );
+  const [ordersState, setOrdersState] = useState<ResourceState<Order[]>>(() =>
+    createInitialResourceState<Order[]>([])
+  );
+  const [leadsState, setLeadsState] = useState<ResourceState<Lead[]>>(() =>
+    createInitialResourceState<Lead[]>([])
+  );
+  const [clientsState, setClientsState] = useState<
+    ResourceState<ClientWithStats[]>
+  >(() => createInitialResourceState<ClientWithStats[]>([]));
+  const products = productsState.data;
+  const orders = ordersState.data;
+  const leads = leadsState.data;
+  const clients = clientsState.data;
+
   const [form, setForm] = useState(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingUpdatedAt, setEditingUpdatedAt] = useState<string | undefined>(
@@ -138,6 +233,7 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
   );
   const [error, setError] = useState("");
   const [conflictBanner, setConflictBanner] = useState("");
+  const conflictTimerRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [pdfModal, setPdfModal] = useState<{
     templateId: PdfTemplateId;
@@ -146,6 +242,11 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
   } | null>(null);
   const [invoicesIntent, setInvoicesIntent] = useState<InvoicesIntent | null>(null);
   const [invoiceCounts, setInvoiceCounts] = useState<Record<string, number>>({});
+  const [invoiceCancelledCounts, setInvoiceCancelledCounts] = useState<
+    Record<string, number>
+  >({});
+  const [invoiceCountsError, setInvoiceCountsError] = useState("");
+  const [invoiceCountsReloadKey, setInvoiceCountsReloadKey] = useState(0);
   const [invoiceBusyOrder, setInvoiceBusyOrder] = useState<string | null>(null);
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [selectedProductQtys, setSelectedProductQtys] = useState<
@@ -157,43 +258,130 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
     clients: false,
     products: false,
     invoices: false,
+    integrations: false,
+    system: false,
     settings: false,
   });
 
-  const loadProducts = useCallback(async () => {
-    const res = await fetch("/api/products?all=1", { cache: "no-store" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+  const clearConflictBanner = useCallback(() => {
+    if (conflictTimerRef.current !== null) {
+      window.clearTimeout(conflictTimerRef.current);
+      conflictTimerRef.current = null;
     }
-    if (res.ok) setProducts(await res.json());
+    setConflictBanner("");
+  }, []);
+
+  const notifyConflict = useCallback((msg: string) => {
+    if (conflictTimerRef.current !== null) {
+      window.clearTimeout(conflictTimerRef.current);
+      conflictTimerRef.current = null;
+    }
+    setConflictBanner(msg);
+    conflictTimerRef.current = window.setTimeout(() => {
+      conflictTimerRef.current = null;
+      setConflictBanner("");
+    }, 8_000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (conflictTimerRef.current !== null) {
+        window.clearTimeout(conflictTimerRef.current);
+        conflictTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const loadProducts = useCallback(async () => {
+    setProductsState((prev) =>
+      prev.loadedOnce ? prev : { ...prev, status: "loading" }
+    );
+    try {
+      const res = await fetch("/api/products?all=1", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        setProductsState((prev) => reduceResourceError(prev, parsed));
+        return;
+      }
+      const data = (await res.json()) as Product[];
+      setProductsState(reduceResourceSuccess(data, data.length === 0));
+    } catch (err) {
+      const parsed = parseNetworkError(err, "ru");
+      setProductsState((prev) => reduceResourceError(prev, parsed));
+    }
   }, []);
 
   const loadOrders = useCallback(async () => {
-    const res = await fetch("/api/orders", { cache: "no-store" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    setOrdersState((prev) =>
+      prev.loadedOnce ? prev : { ...prev, status: "loading" }
+    );
+    try {
+      const res = await fetch("/api/orders", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        setOrdersState((prev) => reduceResourceError(prev, parsed));
+        return;
+      }
+      const data = (await res.json()) as Order[];
+      setOrdersState(reduceResourceSuccess(data, data.length === 0));
+    } catch (err) {
+      const parsed = parseNetworkError(err, "ru");
+      setOrdersState((prev) => reduceResourceError(prev, parsed));
     }
-    if (res.ok) setOrders(await res.json());
   }, []);
 
   const loadLeads = useCallback(async () => {
-    const res = await fetch("/api/leads", { cache: "no-store" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    setLeadsState((prev) =>
+      prev.loadedOnce ? prev : { ...prev, status: "loading" }
+    );
+    try {
+      const res = await fetch("/api/leads", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        setLeadsState((prev) => reduceResourceError(prev, parsed));
+        return;
+      }
+      const data = (await res.json()) as Lead[];
+      setLeadsState(reduceResourceSuccess(data, data.length === 0));
+    } catch (err) {
+      const parsed = parseNetworkError(err, "ru");
+      setLeadsState((prev) => reduceResourceError(prev, parsed));
     }
-    if (res.ok) setLeads(await res.json());
   }, []);
 
   const loadClients = useCallback(async () => {
-    const res = await fetch("/api/clients", { cache: "no-store" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    setClientsState((prev) =>
+      prev.loadedOnce ? prev : { ...prev, status: "loading" }
+    );
+    try {
+      const res = await fetch("/api/clients", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        setClientsState((prev) => reduceResourceError(prev, parsed));
+        return;
+      }
+      const data = (await res.json()) as ClientWithStats[];
+      setClientsState(reduceResourceSuccess(data, data.length === 0));
+    } catch (err) {
+      const parsed = parseNetworkError(err, "ru");
+      setClientsState((prev) => reduceResourceError(prev, parsed));
     }
-    if (res.ok) setClients(await res.json());
   }, []);
 
   const refreshActiveTab = useCallback(async () => {
@@ -238,22 +426,39 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
     };
   }, [authed, refreshActiveTab]);
 
-  // Invoice counts per order (silently ignored while the invoice module is not migrated).
+  // Invoice counts per order: preserve previous counts on transient errors (partial failure),
+  // silently ignore only when the invoice module is not yet migrated.
   useEffect(() => {
     if (!authed || tab !== "orders" || orders.length === 0) return;
     let cancelled = false;
     invoiceApi
       .counts(orders.map((o) => o.id))
       .then((res) => {
-        if (!cancelled) setInvoiceCounts(res.counts);
+        if (cancelled) return;
+        setInvoiceCounts(res.counts);
+        setInvoiceCancelledCounts(res.cancelledCounts ?? {});
+        setInvoiceCountsError("");
       })
-      .catch(() => {
-        if (!cancelled) setInvoiceCounts({});
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof InvoiceApiError) {
+          if (err.status === 401) {
+            setAuthed(false);
+            return;
+          }
+          if (err.status === 503 && err.code === "module_not_migrated") {
+            setInvoiceCountsError("");
+            return;
+          }
+          setInvoiceCountsError(err.message);
+          return;
+        }
+        setInvoiceCountsError("Не удалось обновить счётчики связанных счетов.");
       });
     return () => {
       cancelled = true;
     };
-  }, [authed, tab, orders]);
+  }, [authed, tab, orders, invoiceCountsReloadKey]);
 
   const clearInvoicesIntent = useCallback(() => setInvoicesIntent(null), []);
   const handleUnauthorized = useCallback(() => setAuthed(false), []);
@@ -277,7 +482,7 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
           setAuthed(false);
           return;
         }
-        if (err.status === 503) {
+        if (err.status === 503 && err.code === "module_not_migrated") {
           setTab("invoices");
           return;
         }
@@ -314,11 +519,6 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
     setInvoicesIntent({ kind: "new", prefill });
   }
 
-  function notifyConflict(msg: string) {
-    setConflictBanner(msg);
-    window.setTimeout(() => setConflictBanner(""), 8_000);
-  }
-
   async function login(e: FormEvent) {
     e.preventDefault();
     setError("");
@@ -329,52 +529,78 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
       });
-      if (res.status === 429) {
-        const retry = Number(res.headers.get("Retry-After") || "0");
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        if (res.status === 429) {
+          setError(
+            parsed.retryAfterSec
+              ? `Слишком много попыток входа. Повторите через ${parsed.retryAfterSec} сек.`
+              : parsed.message
+          );
+          return;
+        }
+        if (res.status === 503) {
+          setError(
+            formatErrorWithRequestId({
+              message: parsed.message,
+              requestId: parsed.requestId,
+            })
+          );
+          return;
+        }
         setError(
-          retry > 0
-            ? `Слишком много попыток входа. Повторите через ${retry} сек.`
-            : "Слишком много попыток входа. Подождите немного."
+          res.status === 401
+            ? "Неверный пароль"
+            : formatErrorWithRequestId({
+                message: parsed.message,
+                requestId: parsed.requestId,
+              })
         );
         return;
       }
-      if (res.status === 503) {
-        setError(
-          "Хранилище сессий или параметры входа не настроены. Примените миграцию БД (npm run db:security:migrate)."
-        );
-        return;
-      }
-      if (!res.ok) throw new Error("bad");
       setAuthed(true);
       setPassword("");
-    } catch {
-      setError("Неверный пароль");
+    } catch (err) {
+      setError(parseNetworkError(err, "ru").message);
     } finally {
       setLoading(false);
     }
   }
 
   function resetClientSessionState() {
+    clearConflictBanner();
     setAuthed(false);
     setPdfModal(null);
     setSelectedOrderIds([]);
     setSelectedProductQtys({});
-    setProducts([]);
-    setOrders([]);
-    setLeads([]);
-    setClients([]);
+    setProductsState(createInitialResourceState<Product[]>([]));
+    setOrdersState(createInitialResourceState<Order[]>([]));
+    setLeadsState(createInitialResourceState<Lead[]>([]));
+    setClientsState(createInitialResourceState<ClientWithStats[]>([]));
+    setInvoiceCounts({});
+    setInvoiceCancelledCounts({});
+    setInvoiceCountsError("");
   }
 
   async function logout() {
+    setLoading(true);
     try {
       const res = await fetch("/api/admin/login", { method: "DELETE" });
       if (res.ok || res.status === 401) {
         resetClientSessionState();
         return;
       }
-      notifyConflict("Не удалось завершить сессию на сервере. Повторите попытку.");
-    } catch {
-      notifyConflict("Ошибка сети при выходе из админки. Проверьте подключение.");
+      const parsed = await parseApiErrorResponse(res, "ru");
+      notifyConflict(
+        formatErrorWithRequestId({
+          message: parsed.message || "Не удалось завершить сессию на сервере.",
+          requestId: parsed.requestId,
+        })
+      );
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -391,9 +617,15 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
         resetClientSessionState();
         return;
       }
-      notifyConflict("Не удалось отозвать сессии на сервере. Повторите попытку.");
-    } catch {
-      notifyConflict("Ошибка сети при отзыве всех сессий. Проверьте подключение.");
+      const parsed = await parseApiErrorResponse(res, "ru");
+      notifyConflict(
+        formatErrorWithRequestId({
+          message: parsed.message || "Не удалось отозвать сессии на сервере.",
+          requestId: parsed.requestId,
+        })
+      );
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     } finally {
       setLoading(false);
     }
@@ -485,28 +717,25 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
       }
       if (res.status === 409) {
         await loadProducts();
-        resetForm();
         notifyConflict(
-          "Товар был изменён другим сотрудником. Список обновлён — откройте карточку заново."
+          "Товар был изменён другим сотрудником. Список обновлён — проверьте изменения, ваши введённые поля сохранены в форме."
         );
         return;
       }
-      if (res.status === 400) {
-        const errPayload = (await res.json().catch(() => null)) as
-          | { error?: string }
-          | null;
-        if (errPayload?.error === "invalid_image_url") {
-          setError(
-            "URL изображения должен быть пустым, начинаться с https:// или быть локальным путём вида /images/..."
-          );
-          return;
-        }
+      if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        setError(
+          formatErrorWithRequestId({
+            message: parsed.message,
+            requestId: parsed.requestId,
+          })
+        );
+        return;
       }
-      if (!res.ok) throw new Error("fail");
       resetForm();
       await loadProducts();
-    } catch {
-      setError("Не удалось сохранить товар");
+    } catch (err) {
+      setError(parseNetworkError(err, "ru").message);
     } finally {
       setLoading(false);
     }
@@ -514,104 +743,162 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
 
   async function removeProduct(id: string) {
     if (!confirm("Удалить товар?")) return;
-    const res = await fetch(`/api/products/${id}`, { method: "DELETE" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    try {
+      const res = await fetch(`/api/products/${id}`, { method: "DELETE" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok || res.status === 404) {
+        await loadProducts();
+        return;
+      }
+      const parsed = await parseApiErrorResponse(res, "ru");
+      notifyConflict(
+        formatErrorWithRequestId({
+          message: parsed.message || "Не удалось удалить товар.",
+          requestId: parsed.requestId,
+        })
+      );
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    if (res.ok || res.status === 404) {
-      await loadProducts();
-      return;
-    }
-    notifyConflict("Не удалось удалить товар. Попробуйте обновить страницу.");
   }
 
   async function changeOrderStatus(order: Order, status: OrderStatus) {
-    const res = await fetch(`/api/orders/${order.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status, ifUpdatedAt: order.updatedAt }),
-    });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    try {
+      const res = await fetch(`/api/orders/${order.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status, ifUpdatedAt: order.updatedAt }),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.status === 409) {
+        notifyConflict(
+          "Статус этого заказа только что изменил другой сотрудник — список обновлён."
+        );
+      } else if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        notifyConflict(
+          formatErrorWithRequestId({
+            message: parsed.message || "Не удалось обновить статус заказа.",
+            requestId: parsed.requestId,
+          })
+        );
+      }
+      await loadOrders();
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    if (res.status === 409) {
-      notifyConflict(
-        "Статус этого заказа только что изменил другой сотрудник — список обновлён."
-      );
-    } else if (!res.ok) {
-      notifyConflict("Не удалось обновить статус заказа.");
-    }
-    await loadOrders();
   }
 
   async function removeOrder(id: string) {
     if (!confirm("Удалить заказ?")) return;
-    const res = await fetch(`/api/orders/${id}`, { method: "DELETE" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
-    }
-    if (res.ok || res.status === 404) {
-      await loadOrders();
-      return;
-    }
-    if (res.status === 409) {
+    try {
+      const res = await fetch(`/api/orders/${id}`, { method: "DELETE" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok || res.status === 404) {
+        await loadOrders();
+        return;
+      }
+      const parsed = await parseApiErrorResponse(res, "ru");
       notifyConflict(
-        "По заказу есть счета. Удалите черновики счетов или переведите заказ в статус «Отменён»."
+        formatErrorWithRequestId({
+          message:
+            res.status === 409
+              ? parsed.message ||
+                "По заказу есть связанные счета (в том числе аннулированные). Переведите заказ в статус «Отменён»."
+              : parsed.message || "Не удалось удалить заказ.",
+          requestId: parsed.requestId,
+        })
       );
-      return;
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    notifyConflict("Не удалось удалить заказ.");
   }
 
   async function changeLeadStatus(lead: Lead, status: LeadStatus) {
-    const res = await fetch(`/api/leads/${lead.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status, ifUpdatedAt: lead.updatedAt }),
-    });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    try {
+      const res = await fetch(`/api/leads/${lead.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status, ifUpdatedAt: lead.updatedAt }),
+      });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.status === 409) {
+        notifyConflict(
+          "Статус заявки только что изменил другой сотрудник — список обновлён."
+        );
+      } else if (!res.ok) {
+        const parsed = await parseApiErrorResponse(res, "ru");
+        notifyConflict(
+          formatErrorWithRequestId({
+            message: parsed.message || "Не удалось обновить статус заявки.",
+            requestId: parsed.requestId,
+          })
+        );
+      }
+      await loadLeads();
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    if (res.status === 409) {
-      notifyConflict(
-        "Статус заявки только что изменил другой сотрудник — список обновлён."
-      );
-    } else if (!res.ok) {
-      notifyConflict("Не удалось обновить статус заявки.");
-    }
-    await loadLeads();
   }
 
   async function removeLead(id: string) {
     if (!confirm("Удалить заявку?")) return;
-    const res = await fetch(`/api/leads/${id}`, { method: "DELETE" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    try {
+      const res = await fetch(`/api/leads/${id}`, { method: "DELETE" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok || res.status === 404) {
+        await loadLeads();
+        return;
+      }
+      const parsed = await parseApiErrorResponse(res, "ru");
+      notifyConflict(
+        formatErrorWithRequestId({
+          message: parsed.message || "Не удалось удалить заявку.",
+          requestId: parsed.requestId,
+        })
+      );
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    if (res.ok || res.status === 404) {
-      await loadLeads();
-      return;
-    }
-    notifyConflict("Не удалось удалить заявку.");
   }
 
   async function removeClient(id: string) {
     if (!confirm("Удалить клиента из базы?")) return;
-    const res = await fetch(`/api/clients/${id}`, { method: "DELETE" });
-    if (res.status === 401) {
-      setAuthed(false);
-      return;
+    try {
+      const res = await fetch(`/api/clients/${id}`, { method: "DELETE" });
+      if (res.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      if (res.ok || res.status === 404) {
+        await loadClients();
+        return;
+      }
+      const parsed = await parseApiErrorResponse(res, "ru");
+      notifyConflict(
+        formatErrorWithRequestId({
+          message: parsed.message || "Не удалось удалить клиента.",
+          requestId: parsed.requestId,
+        })
+      );
+    } catch (err) {
+      notifyConflict(parseNetworkError(err, "ru").message);
     }
-    if (res.ok || res.status === 404) {
-      await loadClients();
-      return;
-    }
-    notifyConflict("Не удалось удалить клиента.");
   }
 
   if (!authed) {
@@ -672,9 +959,19 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
       </div>
 
       {conflictBanner && (
-        <p className="border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          {conflictBanner}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+        >
+          <span>{conflictBanner}</span>
+          <button
+            type="button"
+            onClick={clearConflictBanner}
+            className="text-xs underline underline-offset-4 hover:text-navy"
+          >
+            Закрыть
+          </button>
+        </div>
       )}
 
       <div className="flex flex-wrap gap-2 border-b border-line pb-3">
@@ -688,6 +985,8 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
             ],
             ["products", "Товары"],
             ["invoices", "Счета"],
+            ["integrations", "Интеграции"],
+            ["system", "Состояние системы"],
             ["settings", "Настройки"],
           ] as const
         ).map(([id, label]) => (
@@ -772,11 +1071,39 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
             </div>
           </div>
 
-          {orders.length === 0 ? (
+          <ResourceErrorView
+            state={ordersState}
+            onRetry={() => void loadOrders()}
+          />
+
+          {invoiceCountsError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+            >
+              <span>
+                Частичный сбой: не удалось обновить счётчики связанных счетов (
+                {invoiceCountsError}). Предыдущие значения сохранены.
+              </span>
+              <button
+                type="button"
+                onClick={() => setInvoiceCountsReloadKey((k) => k + 1)}
+                className="border border-amber-400 bg-white px-2.5 py-1 text-xs font-medium text-navy hover:border-navy"
+              >
+                Повторить
+              </button>
+            </div>
+          )}
+
+          {ordersState.status === "loading" && !ordersState.loadedOnce ? (
+            <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
+              Загрузка заказов…
+            </p>
+          ) : ordersState.status === "empty" ? (
             <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
               Пока нет заказов
             </p>
-          ) : (
+          ) : orders.length > 0 ? (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {orders.map((order) => {
                 const whatsappUrl = buildOrderWhatsAppUrl(order);
@@ -906,6 +1233,9 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                           className="text-left text-xs text-gold-dim underline underline-offset-4 hover:text-navy"
                         >
                           Счета по заказу: {invoiceCounts[order.id]}
+                          {(invoiceCancelledCounts[order.id] ?? 0) > 0
+                            ? ` (аннулир.: ${invoiceCancelledCounts[order.id]})`
+                            : ""}
                         </button>
                       )}
                       <select
@@ -929,16 +1259,23 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                       <button
                         type="button"
                         onClick={() => void removeOrder(order.id)}
+                        title={
+                          (invoiceCounts[order.id] ?? 0) > 0
+                            ? "По заказу есть связанные счета (включая аннулированные): удаление заблокировано сервером — переведите заказ в статус «Отменён»."
+                            : undefined
+                        }
                         className="border border-red-200 px-3 py-2 text-sm text-red-700 hover:bg-red-50"
                       >
-                        Удалить
+                        {(invoiceCounts[order.id] ?? 0) > 0
+                          ? "Удалить (есть счета)"
+                          : "Удалить"}
                       </button>
                     </div>
                   </article>
                 );
               })}
             </div>
-          )}
+          ) : null}
         </div>
         );
       })()}
@@ -961,11 +1298,20 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
             </button>
           </div>
 
-          {leads.length === 0 ? (
+          <ResourceErrorView
+            state={leadsState}
+            onRetry={() => void loadLeads()}
+          />
+
+          {leadsState.status === "loading" && !leadsState.loadedOnce ? (
+            <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
+              Загрузка заявок…
+            </p>
+          ) : leadsState.status === "empty" ? (
             <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
               Пока нет заявок
             </p>
-          ) : (
+          ) : leads.length > 0 ? (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {leads.map((lead) => {
                 const whatsappUrl = buildLeadWhatsAppUrl(lead);
@@ -1000,19 +1346,28 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                       {formatDate(lead.createdAt)} · {lead.source} ·{" "}
                       <span
                         className={
-                          lead.delivery === "bitrix_failed"
-                            ? "text-amber-800"
-                            : "text-muted"
+                          lead.delivery === "delivered" ||
+                          lead.delivery === "bitrix"
+                            ? "text-emerald-800"
+                            : lead.delivery === "failed" ||
+                                lead.delivery === "bitrix_failed" ||
+                                lead.delivery === "configuration_required" ||
+                                lead.delivery === "delivery_unknown"
+                              ? "text-amber-800"
+                              : "text-muted"
                         }
                       >
                         {deliveryLabel(lead.delivery)}
+                        {lead.externalId ? ` (#${lead.externalId})` : ""}
                       </span>
                     </p>
-                    {lead.delivery === "bitrix_failed" && lead.deliveryError && (
-                      <p className="mt-1 text-[11px] text-amber-800/90">
-                        {lead.deliveryError}
-                      </p>
-                    )}
+                    {lead.delivery !== "delivered" &&
+                      lead.delivery !== "bitrix" &&
+                      lead.deliveryError && (
+                        <p className="mt-1 text-[11px] text-amber-800/90">
+                          {lead.deliveryError}
+                        </p>
+                      )}
 
                     {(lead.message || answersEntries.length > 0) && (
                       <div className="mt-4 flex-1 space-y-2 border-t border-line pt-4 text-sm">
@@ -1083,7 +1438,7 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                 );
               })}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -1105,11 +1460,20 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
             </button>
           </div>
 
-          {clients.length === 0 ? (
+          <ResourceErrorView
+            state={clientsState}
+            onRetry={() => void loadClients()}
+          />
+
+          {clientsState.status === "loading" && !clientsState.loadedOnce ? (
+            <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
+              Загрузка клиентов…
+            </p>
+          ) : clientsState.status === "empty" ? (
             <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
               Пока нет клиентов
             </p>
-          ) : (
+          ) : clients.length > 0 ? (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {clients.map((client) => {
                 const whatsappUrl = buildClientWhatsAppUrl(client);
@@ -1137,8 +1501,12 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                       </div>
                       <div className="flex justify-between gap-3">
                         <span className="text-muted">Сумма</span>
-                        <span className="text-navy">
-                          {formatPrice(client.totalSpent, client.currency)}
+                        <span className="text-right text-navy">
+                          {client.spentByCurrency && client.spentByCurrency.length > 1
+                            ? client.spentByCurrency
+                                .map((b) => formatPrice(b.total, b.symbol))
+                                .join(" · ")
+                            : formatPrice(client.totalSpent, client.currency)}
                         </span>
                       </div>
                       <div className="flex justify-between gap-3">
@@ -1174,12 +1542,16 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
                 );
               })}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
       {tab === "products" && (
         <>
+          <ResourceErrorView
+            state={productsState}
+            onRetry={() => void loadProducts()}
+          />
           <form
             onSubmit={saveProduct}
             className="border border-line bg-white p-6 md:p-8"
@@ -1547,7 +1919,12 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
               );
             });
             })()}
-            {products.length === 0 && (
+            {productsState.status === "loading" && !productsState.loadedOnce && (
+              <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
+                Загрузка каталога…
+              </p>
+            )}
+            {productsState.status === "empty" && (
               <p className="text-sm text-muted">Пока нет товаров</p>
             )}
           </div>
@@ -1561,6 +1938,14 @@ export function AdminPanel({ initiallyAuthed }: { initiallyAuthed: boolean }) {
           onIntentHandled={clearInvoicesIntent}
           onUnauthorized={handleUnauthorized}
         />
+      )}
+
+      {tab === "integrations" && (
+        <IntegrationsTab onUnauthorized={handleUnauthorized} />
+      )}
+
+      {tab === "system" && (
+        <SystemHealthTab onUnauthorized={handleUnauthorized} />
       )}
 
       {tab === "settings" && (

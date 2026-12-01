@@ -10,6 +10,11 @@ import {
   type InvoiceCurrency,
 } from "@/lib/invoices/money";
 import type { CompanySettings } from "@/lib/invoices/types";
+import { validatePhoneLoose } from "@/lib/invoices/validators";
+import {
+  getBusinessPhoneErrorMessage,
+  KZ_PHONE_PLACEHOLDER,
+} from "@/lib/phone";
 import { COMPANY_FIELD_LABELS, InvoiceApiError, invoiceApi } from "./api";
 import { ModuleNotReady } from "./ModuleNotReady";
 
@@ -78,6 +83,7 @@ export function CompanySettingsPanel({ onUnauthorized }: Props) {
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
+    setLoadError("");
     try {
       const { settings, missing: miss } = await invoiceApi.getCompany();
       setForm(toForm(settings));
@@ -87,7 +93,7 @@ export function CompanySettingsPanel({ onUnauthorized }: Props) {
     } catch (err) {
       if (err instanceof InvoiceApiError) {
         if (err.status === 401) return onUnauthorized();
-        if (err.status === 503) return setNotMigrated(true);
+        if (err.status === 503 && err.code === "module_not_migrated") return setNotMigrated(true);
         return setLoadError(err.message);
       }
       setLoadError("Не удалось загрузить настройки");
@@ -101,9 +107,16 @@ export function CompanySettingsPanel({ onUnauthorized }: Props) {
   if (notMigrated) return <ModuleNotReady />;
   if (loadError) {
     return (
-      <p role="alert" className="border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
-        {loadError}
-      </p>
+      <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border border-red-200 bg-red-50 px-4 py-4 text-sm text-red-800">
+        <span>{loadError}</span>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100"
+        >
+          Повторить
+        </button>
+      </div>
     );
   }
   if (!form) return <p className="text-sm text-muted">Загрузка…</p>;
@@ -132,6 +145,11 @@ export function CompanySettingsPanel({ onUnauthorized }: Props) {
     if (!Number.isInteger(dueDays)) {
       setError("Срок оплаты по умолчанию — целое число дней");
       setFieldErrors(["defaultDueDays"]);
+      return;
+    }
+    if (form.phone.trim() && !validatePhoneLoose(form.phone)) {
+      setError(getBusinessPhoneErrorMessage("ru"));
+      setFieldErrors(["phone"]);
       return;
     }
 
@@ -214,7 +232,14 @@ export function CompanySettingsPanel({ onUnauthorized }: Props) {
             <input className={cls("legalAddress")} value={form.legalAddress} maxLength={300} onChange={(e) => set("legalAddress", e.target.value)} />
           </Field>
           <Field label="Телефон">
-            <input className={cls("phone")} value={form.phone} maxLength={40} onChange={(e) => set("phone", e.target.value)} />
+            <input
+              className={cls("phone")}
+              inputMode="tel"
+              placeholder={KZ_PHONE_PLACEHOLDER}
+              value={form.phone}
+              maxLength={25}
+              onChange={(e) => set("phone", e.target.value)}
+            />
           </Field>
           <Field label="E-mail">
             <input className={cls("email")} type="email" value={form.email} maxLength={254} onChange={(e) => set("email", e.target.value)} />

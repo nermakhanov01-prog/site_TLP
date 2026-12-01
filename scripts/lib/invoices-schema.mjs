@@ -11,6 +11,7 @@ import {
 } from "./security-schema.mjs";
 
 export const INVOICES_MIGRATION_ID = "invoices_v1";
+export const INVOICES_V3_MIGRATION_ID = "invoices_v3";
 export { INVOICES_V2_MIGRATION_ID };
 
 export const INVOICE_TABLES = [
@@ -19,6 +20,7 @@ export const INVOICE_TABLES = [
   "invoices",
   "invoice_items",
   "invoice_payments",
+  "invoice_payment_adjustments",
   "invoice_events",
 ];
 
@@ -200,8 +202,100 @@ BEGIN
 END;
 `;
 
+/**
+ * invoices_v3: append-only payment adjustments (refunds & storno) without deleting original payments,
+ * plus updated status-transition trigger that enforces net paid_minor = SUM(payments) - SUM(adjustments).
+ */
+export const INVOICES_V3_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS invoice_payment_adjustments (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  original_payment_id TEXT NOT NULL REFERENCES invoice_payments(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('refund', 'storno')),
+  amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+  reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+  adjusted_at TEXT NOT NULL,
+  admin_actor TEXT NOT NULL CHECK (length(trim(admin_actor)) > 0),
+  idempotency_key TEXT,
+  request_hash TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_payment_adjustments_invoice
+  ON invoice_payment_adjustments(invoice_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_invoice_payment_adjustments_payment
+  ON invoice_payment_adjustments(original_payment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoice_payment_adjustments_idempotency
+  ON invoice_payment_adjustments(invoice_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_no_update;
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_no_delete;
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_validate;
+DROP TRIGGER IF EXISTS trg_invoices_status_transitions;
+
+CREATE TRIGGER trg_invoice_payment_adjustments_no_update
+BEFORE UPDATE ON invoice_payment_adjustments
+BEGIN
+  SELECT RAISE(ABORT, 'adjustment_immutable');
+END;
+
+CREATE TRIGGER trg_invoice_payment_adjustments_no_delete
+BEFORE DELETE ON invoice_payment_adjustments
+WHEN EXISTS (SELECT 1 FROM invoices WHERE id = OLD.invoice_id)
+BEGIN
+  SELECT RAISE(ABORT, 'adjustment_immutable');
+END;
+
+CREATE TRIGGER trg_invoice_payment_adjustments_validate
+BEFORE INSERT ON invoice_payment_adjustments
+WHEN COALESCE((SELECT status FROM invoices WHERE id = NEW.invoice_id), '') NOT IN ('partially_paid', 'paid')
+  OR COALESCE((SELECT invoice_id FROM invoice_payments WHERE id = NEW.original_payment_id), '') != NEW.invoice_id
+  OR NEW.amount_minor <= 0
+  OR NEW.amount_minor > (
+    (SELECT amount_minor FROM invoice_payments WHERE id = NEW.original_payment_id)
+    - COALESCE(
+      (SELECT SUM(amount_minor) FROM invoice_payment_adjustments WHERE original_payment_id = NEW.original_payment_id),
+      0
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'refund_exceeds_payment');
+END;
+
+CREATE TRIGGER trg_invoices_status_transitions
+BEFORE UPDATE ON invoices
+WHEN
+     (OLD.status = 'draft' AND NEW.status NOT IN ('draft', 'issued'))
+  OR (OLD.status = 'issued' AND NEW.status NOT IN ('issued', 'partially_paid', 'paid', 'cancelled'))
+  OR (OLD.status = 'partially_paid' AND NEW.status NOT IN ('partially_paid', 'paid', 'issued'))
+  OR (OLD.status = 'paid' AND NEW.status NOT IN ('paid', 'partially_paid', 'issued'))
+  OR (OLD.status = 'cancelled' AND NEW.status != 'cancelled')
+  OR (NEW.status = 'cancelled' AND NEW.paid_minor > 0)
+  OR (NEW.status = 'paid' AND NEW.paid_minor != NEW.total_minor)
+  OR (NEW.status = 'partially_paid' AND (NEW.paid_minor <= 0 OR NEW.paid_minor >= NEW.total_minor))
+  OR (NEW.status = 'issued' AND NEW.paid_minor != 0)
+  OR (NEW.status = 'draft' AND NEW.paid_minor != 0)
+  OR (
+    NEW.paid_minor != OLD.paid_minor
+    AND NEW.paid_minor != (
+      COALESCE((SELECT SUM(amount_minor) FROM invoice_payments WHERE invoice_id = NEW.id), 0)
+      - COALESCE((SELECT SUM(amount_minor) FROM invoice_payment_adjustments WHERE invoice_id = NEW.id), 0)
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'invalid_status_transition');
+END;
+`;
+
+export function applyInvoicesV3InTx(db) {
+  db.exec(INVOICES_V3_SCHEMA_SQL);
+}
+
 /** Order matters: children first. Used only by the rollback path of the migration script. */
 export const INVOICES_ROLLBACK_SQL = `
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_validate;
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_no_delete;
+DROP TRIGGER IF EXISTS trg_invoice_payment_adjustments_no_update;
 DROP TRIGGER IF EXISTS trg_invoice_payments_no_delete;
 DROP TRIGGER IF EXISTS trg_invoice_payments_no_update;
 DROP TRIGGER IF EXISTS trg_invoice_payments_no_insert_invalid;
@@ -212,6 +306,7 @@ DROP TRIGGER IF EXISTS trg_invoices_no_delete_issued;
 DROP TRIGGER IF EXISTS trg_invoices_status_transitions;
 DROP TRIGGER IF EXISTS trg_invoices_immutable_fields;
 DROP TABLE IF EXISTS invoice_events;
+DROP TABLE IF EXISTS invoice_payment_adjustments;
 DROP TABLE IF EXISTS invoice_payments;
 DROP TABLE IF EXISTS invoice_items;
 DROP TABLE IF EXISTS invoices;

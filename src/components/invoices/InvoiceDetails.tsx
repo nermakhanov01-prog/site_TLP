@@ -49,6 +49,7 @@ export function InvoiceDetails({
   const [events, setEvents] = useState<Array<{ type: string; meta: string; createdAt: string }>>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [blockedPdf, setBlockedPdf] = useState<{ url: string; filename: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -57,6 +58,22 @@ export function InvoiceDetails({
 
   useEffect(() => {
     setCanShareFiles(typeof navigator !== "undefined" && typeof navigator.share === "function");
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      setBlockedPdf((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+  }, []);
+
+  const clearBlockedPdf = useCallback(() => {
+    setBlockedPdf((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
   }, []);
 
   const handleError = useCallback(
@@ -117,9 +134,17 @@ export function InvoiceDetails({
 
   const onOpenPdf = () =>
     withBusy(async () => {
-      const { blob } = await invoiceApi.pdfBlob(invoiceId);
+      clearBlockedPdf();
+      const { blob, filename } = await invoiceApi.pdfBlob(invoiceId);
       const url = URL.createObjectURL(blob);
-      window.open(url, "_blank", "noopener");
+      const popup = window.open(url, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        setBlockedPdf({ url, filename });
+        setNotice(
+          "Браузер заблокировал всплывающее окно PDF. Откройте файл напрямую или скачайте его ниже."
+        );
+        return;
+      }
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     });
 
@@ -181,9 +206,19 @@ export function InvoiceDetails({
     return (
       <Modal title="Счёт" onClose={onClose} wide>
         {error ? (
-          <p role="alert" className="border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
-            {error}
-          </p>
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                void load();
+              }}
+              className="border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-900 hover:bg-red-100"
+            >
+              Повторить
+            </button>
+          </div>
         ) : (
           <p className="text-sm text-muted">Загрузка…</p>
         )}
@@ -411,9 +446,28 @@ export function InvoiceDetails({
           )}
 
           {notice && (
-            <p role="status" className="border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-              {notice}
-            </p>
+            <div role="status" className="border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+              <p>{notice}</p>
+              {blockedPdf && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <a
+                    href={blockedPdf.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="border border-emerald-400 bg-white px-3 py-1 text-xs font-medium text-navy hover:border-navy"
+                  >
+                    Открыть PDF в новой вкладке
+                  </a>
+                  <a
+                    href={blockedPdf.url}
+                    download={blockedPdf.filename}
+                    className="bg-navy px-3 py-1 text-xs text-white"
+                  >
+                    Скачать PDF
+                  </a>
+                </div>
+              )}
+            </div>
           )}
           {error && (
             <p role="alert" className="border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">

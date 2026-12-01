@@ -1,25 +1,30 @@
-import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
+import { NextRequest } from "next/server";
+import { ApiError } from "@/lib/api/errors";
+import { apiJsonOk, runApiRoute } from "@/lib/api/handler";
 import { deleteClient } from "@/lib/clients";
-import { enforceRateLimit, rejectCrossOrigin } from "@/lib/http";
 
 type Params = { params: Promise<{ id: string }> };
 
 export async function DELETE(request: NextRequest, { params }: Params) {
-  const limited = enforceRateLimit(request, "admin-clients-write", 60, 60_000);
-  if (limited) return limited;
-
-  const ok = await isAdminAuthenticated(request);
-  if (!ok) {
-    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  }
-  const forbidden = rejectCrossOrigin(request);
-  if (forbidden) return forbidden;
-
-  const { id } = await params;
-  const deleted = await deleteClient(id);
-  if (!deleted) {
-    return NextResponse.json({ error: "not_found" }, { status: 404 });
-  }
-  return NextResponse.json({ ok: true });
+  return runApiRoute(
+    request,
+    {
+      routeName: "api/clients/[id]:DELETE",
+      rateLimit: {
+        prefix: "admin-clients-write",
+        limit: 60,
+        windowMs: 60_000,
+      },
+      requireAdmin: true,
+      mutation: true,
+    },
+    async ({ requestId }) => {
+      const { id } = await params;
+      const deleted = await deleteClient(id);
+      if (!deleted) {
+        throw new ApiError("not_found", 404, "Клиент не найден.");
+      }
+      return apiJsonOk({ ok: true }, 200, { requestId });
+    }
+  );
 }

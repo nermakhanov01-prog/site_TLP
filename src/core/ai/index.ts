@@ -6,6 +6,7 @@ export type {
   AIChannel,
   AIContentPart,
   AIContext,
+  AIDegradedReason,
   AIDocumentError,
   AIExtractedDocument,
   AIHistoryItem,
@@ -14,6 +15,7 @@ export type {
   AIMessage,
   AIMiddleware,
   AIMiddlewareState,
+  AIMode,
   AIProvider,
   AIProviderGenerateInput,
   AIProviderGenerateOutput,
@@ -68,6 +70,7 @@ export {
 export type { DocumentFormat } from "./limits";
 export {
   actionDedupeMiddleware,
+  channelAccessMiddleware,
   defaultMiddlewares,
   inputNormalizationMiddleware,
   isSafeActionHref,
@@ -75,10 +78,7 @@ export {
   stripMarkdown,
   telemetryMiddleware,
 } from "./middleware";
-export {
-  PromptBuilder,
-  buildStaticSystemPrompt,
-} from "./prompts/builder";
+export { PromptBuilder } from "./prompts/builder";
 export type { PromptModule } from "./prompts/knowledge";
 export {
   OpenAIProvider,
@@ -95,9 +95,14 @@ export {
   orderTool,
 } from "./tools";
 export {
+  AIAbortError,
+  AIChannelDisabledError,
   AIEngine,
+  AIGuardrailError,
+  AIProviderError,
   AIValidationError,
   createAIEngine,
+  isAbortError,
   type AIEngineConfig,
 } from "./engine";
 

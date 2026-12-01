@@ -5,7 +5,7 @@ import {
   parseCompanySettingsInput,
   updateCompanySettings,
 } from "@/lib/invoices/company";
-import { jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
+import { extractIfUpdatedAt, jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,7 +22,11 @@ export async function PUT(request: NextRequest) {
     request,
     { kind: "write", mutation: true, body: true },
     ({ body }) => {
-      const settings = updateCompanySettings(parseCompanySettingsInput(body));
+      const { ifUpdatedAt, payload } = extractIfUpdatedAt(request, body);
+      const settings = updateCompanySettings(
+        parseCompanySettingsInput(payload),
+        { ifUpdatedAt }
+      );
       return jsonOk({ settings, missing: missingCompanyFields(settings) });
     }
   );

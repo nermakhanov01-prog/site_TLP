@@ -1,6 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+if (typeof (globalThis as Record<string, unknown>).AsyncLocalStorage === "undefined") {
+  (globalThis as Record<string, unknown>).AsyncLocalStorage = AsyncLocalStorage;
+}
 
 /**
  * Global isolated test-environment bootstrap (`node --import ./tests/setup-isolation.ts`).

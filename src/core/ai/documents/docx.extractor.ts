@@ -1,3 +1,4 @@
+import { AIAbortError } from "../errors";
 import { DOCX_MIME } from "../limits";
 import { DocumentError } from "./errors";
 import { clipText, normalizeText } from "./text";
@@ -11,10 +12,12 @@ export const docxExtractor: DocumentExtractor = {
 
   matches: isZip,
 
-  async extract(buf, { maxChars }) {
+  async extract(buf, { maxChars, signal }) {
+    if (signal?.aborted) throw new AIAbortError();
     assertSafeZip(buf);
 
     const mammothModule = await import("mammoth");
+    if (signal?.aborted) throw new AIAbortError();
     const extractRawText =
       mammothModule.extractRawText ??
       (mammothModule as unknown as { default: typeof mammothModule }).default

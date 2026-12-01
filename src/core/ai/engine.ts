@@ -11,6 +11,11 @@ import {
   type DocumentExtractor,
 } from "./documents";
 import {
+  AIAbortError,
+  AIValidationError,
+  isAbortError,
+} from "./errors";
+import {
   defaultMiddlewares,
   runAfterMiddlewares,
   runBeforeMiddlewares,
@@ -22,12 +27,15 @@ import { ToolRegistry } from "./registry";
 import { builtinTools } from "./tools";
 import type {
   AIAction,
-  AIContentPart,
+  AIAttachment,
   AIContext,
+  AIDegradedReason,
+  AIDocumentError,
   AILocale,
   AIMessage,
   AIMiddleware,
   AIMiddlewareState,
+  AIMode,
   AIProvider,
   AIResponse,
   AIRunRequest,
@@ -35,15 +43,14 @@ import type {
   AnyAITool,
 } from "./types";
 
-export class AIValidationError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message?: string) {
-    super(message || code);
-    this.name = "AIValidationError";
-    this.code = code;
-  }
-}
+export {
+  AIAbortError,
+  AIChannelDisabledError,
+  AIGuardrailError,
+  AIProviderError,
+  AIValidationError,
+  isAbortError,
+} from "./errors";
 
 export type AIEngineConfig = {
   tools?: AnyAITool[];
@@ -55,11 +62,121 @@ export type AIEngineConfig = {
   maxToolSteps?: number;
   /**
    * Time budget of one `run()` (all LLM steps). Keep it below the reverse proxy timeout
-   * (nginx `proxy_read_timeout` is 60s by default): when it runs out, the rule-based
-   * fallback answers instead, so the client never gets a 504.
+   * (nginx `proxy_read_timeout` is 60s by default): when it runs out, the engine switches
+   * explicitly to a degraded mode instead of hanging until 504.
    */
   maxRunMs?: number;
 };
+
+function describeDocumentErrorForUser(
+  code: AIDocumentError,
+  locale: AILocale
+): string {
+  const ru = locale !== "kk";
+  switch (code) {
+    case "encrypted":
+      return ru ? "файл защищён паролем" : "файл құпиясөзбен қорғалған";
+    case "too_large":
+      return ru
+        ? "файл превышает допустимый размер"
+        : "файл рұқсат етілген көлемнен асады";
+    case "empty":
+      return ru
+        ? "файл пустой или не содержит текста"
+        : "файл бос немесе мәтін жоқ";
+    case "unsupported":
+      return ru ? "формат файла не поддерживается" : "файл форматы қолдау таппайды";
+    case "timeout":
+      return ru
+        ? "превышено время обработки файла"
+        : "файлды өңдеу уақыты асып кетті";
+    default:
+      return ru
+        ? "файл повреждён или не читается"
+        : "файл зақымдалған немесе оқылмайды";
+  }
+}
+
+function resolveModeAndNotice(params: {
+  locale: AILocale;
+  isFallback: boolean;
+  fallbackOnly: boolean;
+  degradedReason?: AIDegradedReason;
+  attachments: AIAttachment[];
+  toolTraces: AIToolTrace[];
+}): {
+  mode: AIMode;
+  degradedReason?: AIDegradedReason;
+  notice?: string;
+} {
+  const { locale, isFallback, fallbackOnly, attachments, toolTraces } = params;
+  const ru = locale !== "kk";
+  const failedAttachments = attachments.filter((a) =>
+    Boolean(a.extracted?.error)
+  );
+
+  if (failedAttachments.length > 0) {
+    const details = failedAttachments
+      .map(
+        (a) =>
+          `«${a.name}» (${describeDocumentErrorForUser(a.extracted!.error!, locale)})`
+      )
+      .join(", ");
+    const baseNotice = ru
+      ? `Ошибка обработки документа: ${details}. Проверьте файл или отправьте фото страниц (JPG/PNG).`
+      : `Құжатты өңдеу қатесі: ${details}. Файлды тексеріңіз немесе беттердің фотосын (JPG/PNG) жіберіңіз.`;
+    const extraAiNote = isFallback
+      ? ru
+        ? " Кроме того, AI-консультант сейчас работает в ограниченном режиме."
+        : " Сонымен қатар, AI-кеңесші қазір шектеулі режимде жұмыс істеп тұр."
+      : "";
+    return {
+      mode: "document_processing_error",
+      degradedReason: params.degradedReason ?? "document_error",
+      notice: `${baseNotice}${extraAiNote}`,
+    };
+  }
+
+  if (isFallback) {
+    const reason: AIDegradedReason =
+      params.degradedReason ??
+      (fallbackOnly ? "budget_exceeded" : "provider_error");
+
+    if (attachments.length > 0) {
+      return {
+        mode: "document_analysis_unavailable",
+        degradedReason: reason,
+        notice: ru
+          ? "Анализ прикреплённого файла сейчас недоступен (AI временно недоступен или работает в ограниченном режиме). Содержимое документа не анализировалось."
+          : "Тіркелген файлды талдау қазір қолжетімсіз (AI уақытша қолжетімсіз немесе шектеулі режимде). Құжат мазмұны талданбады.",
+      };
+    }
+
+    if (fallbackOnly || reason === "budget_exceeded") {
+      return {
+        mode: "autoresponder_limited",
+        degradedReason: "budget_exceeded",
+        notice: ru
+          ? "Ограниченный режим автоответчика: это шаблонный ответ, а не полноценный ответ AI."
+          : "Шектеулі автожауап режимі: бұл толық AI жауабы емес, шаблонды жауап.",
+      };
+    }
+
+    return {
+      mode: "ai_unavailable",
+      degradedReason: reason,
+      notice: ru
+        ? "AI-консультант временно недоступен — показан шаблонный ответ автоответчика."
+        : "AI-кеңесші уақытша қолжетімсіз — автожауап бергіштің шаблонды жауабы көрсетілді.",
+    };
+  }
+
+  const hasToolFailure = toolTraces.some((t) => !t.ok);
+  return {
+    mode: "ai_available",
+    ...(hasToolFailure ? { degradedReason: "partial_tool_failure" as const } : {}),
+  };
+}
 
 export class AIEngine {
   readonly tools: ToolRegistry;
@@ -109,6 +226,10 @@ export class AIEngine {
   }
 
   async run(raw: AIRunRequest): Promise<AIResponse> {
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
     const deadline = Date.now() + this.maxRunMs;
     if (
       typeof raw.message === "string" &&
@@ -126,6 +247,7 @@ export class AIEngine {
       locale,
       channel: raw.channel || "web",
       sessionId: raw.sessionId,
+      turnId: raw.turnId,
       metadata: raw.metadata,
       ...(raw.fallbackOnly ? { fallbackOnly: true } : {}),
     };
@@ -144,6 +266,10 @@ export class AIEngine {
 
     const state = await runBeforeMiddlewares(this.middlewares, initialState);
 
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
     if (
       !state.request.message &&
       state.request.attachments.length === 0
@@ -153,14 +279,24 @@ export class AIEngine {
 
     // Read PDF/DOCX attachments on the server so every provider "sees" their content.
     state.request.attachments = await this.documents.resolve(
-      state.request.attachments
+      state.request.attachments,
+      raw.signal
     );
+
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
 
     const availableTools = this.tools.listForContext(state.context);
     const systemContent = await this.prompts.build(
       state.context,
-      availableTools
+      availableTools,
+      raw.signal
     );
+
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
 
     const userContent = buildUserContent(
       state.request.message,
@@ -183,9 +319,13 @@ export class AIEngine {
     let finalReply: string | null = null;
     let usedProvider = "fallback";
     let usedModel: string | undefined;
+    let fallbackUsed = false;
+    let degradedReason: AIDegradedReason | undefined;
 
     for (let step = 0; step < this.maxToolSteps; step++) {
-      if (raw.signal?.aborted) break;
+      if (raw.signal?.aborted) {
+        throw new AIAbortError();
+      }
       const output = await this.providers.generate({
         messages,
         tools: availableTools,
@@ -196,6 +336,10 @@ export class AIEngine {
 
       usedProvider = output.provider;
       usedModel = output.model;
+      fallbackUsed = Boolean(output.fallbackUsed) || output.provider === "fallback";
+      if (output.degradedReason) {
+        degradedReason = output.degradedReason;
+      }
 
       if (output.actions?.length) {
         collectedActions.push(...output.actions);
@@ -205,6 +349,10 @@ export class AIEngine {
       if (stepCalls.length === 0) {
         finalReply = output.content;
         break;
+      }
+
+      if (raw.signal?.aborted) {
+        throw new AIAbortError();
       }
 
       messages.push({
@@ -227,6 +375,9 @@ export class AIEngine {
 
       const outcomes = await Promise.all(
         plannedCalls.map(async ({ call, blocked }) => {
+          if (raw.signal?.aborted) {
+            throw new AIAbortError();
+          }
           if (blocked) {
             return {
               call,
@@ -237,6 +388,7 @@ export class AIEngine {
                 }),
                 actions: [] as AIAction[],
                 ok: false,
+                error: "tool_already_called_this_turn",
                 durationMs: 0,
               },
             };
@@ -253,6 +405,7 @@ export class AIEngine {
           tool: call.name,
           durationMs: outcome.durationMs,
           ok: outcome.ok,
+          ...(outcome.error ? { error: outcome.error } : {}),
         });
         if (outcome.actions.length > 0) {
           collectedActions.push(...outcome.actions);
@@ -266,6 +419,10 @@ export class AIEngine {
       }
     }
 
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
     if (!finalReply) {
       const summaryOutput = await this.providers.generate({
         messages,
@@ -276,75 +433,66 @@ export class AIEngine {
       });
       usedProvider = summaryOutput.provider;
       usedModel = summaryOutput.model;
+      fallbackUsed =
+        Boolean(summaryOutput.fallbackUsed) ||
+        summaryOutput.provider === "fallback";
+      if (summaryOutput.degradedReason) {
+        degradedReason = summaryOutput.degradedReason;
+      }
       if (summaryOutput.actions?.length) {
         collectedActions.push(...summaryOutput.actions);
       }
       finalReply = summaryOutput.content;
     }
 
+    if (raw.signal?.aborted) {
+      throw new AIAbortError();
+    }
+
+    const isFallback = fallbackUsed || usedProvider === "fallback";
+    const resolvedStatus = resolveModeAndNotice({
+      locale: state.context.locale,
+      isFallback,
+      fallbackOnly: state.context.fallbackOnly === true,
+      degradedReason,
+      attachments: state.request.attachments,
+      toolTraces,
+    });
+
     const fallbackText =
-      state.request.message ||
-      (state.request.attachments.length > 0 ? "файл" : "");
+      state.request.attachments.length > 0
+        ? "файл"
+        : state.request.message;
+    const reply =
+      finalReply?.trim() ||
+      (resolvedStatus.mode === "document_processing_error" &&
+      resolvedStatus.notice
+        ? resolvedStatus.notice
+        : fallbackReply(fallbackText, state.context.locale));
+
     const response: AIResponse = {
-      reply:
-        finalReply?.trim() ||
-        fallbackReply(fallbackText, state.context.locale),
+      reply,
       actions: collectedActions,
       provider: usedProvider,
       model: usedModel,
+      mode: resolvedStatus.mode,
+      isFallback,
+      ...(resolvedStatus.degradedReason
+        ? { degradedReason: resolvedStatus.degradedReason }
+        : {}),
+      ...(resolvedStatus.notice ? { notice: resolvedStatus.notice } : {}),
       toolTraces,
       attachments: toProcessedAttachments(state.request.attachments),
     };
 
-    return runAfterMiddlewares(this.middlewares, response, state);
-  }
-
-  /**
-   * Convenience method for pre-assembled message arrays (backwards compatibility).
-   */
-  async askMessages(
-    messages: Array<{
-      role: "user" | "assistant";
-      content: string | AIContentPart[];
-    }>,
-    locale: AILocale,
-    channel = "web"
-  ): Promise<string> {
-    const last = messages[messages.length - 1];
-    if (!last || last.role !== "user") {
-      return fallbackReply("", locale);
+    try {
+      return await runAfterMiddlewares(this.middlewares, response, state);
+    } catch (error) {
+      if (isAbortError(error)) {
+        throw error instanceof AIAbortError ? error : new AIAbortError();
+      }
+      throw error;
     }
-
-    const history = messages.slice(0, -1);
-    if (typeof last.content === "string") {
-      const res = await this.run({
-        message: last.content,
-        history,
-        locale,
-        channel,
-      });
-      return res.reply;
-    }
-
-    // Multimodal user content already built
-    const textPart = extractMessageText(last.content);
-    const imageParts = last.content.filter(
-      (p): p is { type: "image_url"; image_url: { url: string } } =>
-        p.type === "image_url"
-    );
-    const res = await this.run({
-      message: textPart,
-      attachments: imageParts.map((img, idx) => ({
-        name: `image-${idx + 1}.jpg`,
-        mime: "image/jpeg",
-        kind: "image" as const,
-        data: img.image_url.url,
-      })),
-      history,
-      locale,
-      channel,
-    });
-    return res.reply;
   }
 }
 

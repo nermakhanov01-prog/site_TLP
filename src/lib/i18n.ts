@@ -1,3 +1,7 @@
+import {
+  getKzPhoneErrorMessage,
+  KZ_PHONE_PLACEHOLDER,
+} from "./phone";
 import { Locale } from "./site";
 
 export type Dictionary = {
@@ -132,6 +136,8 @@ export type Dictionary = {
   form: {
     error: string;
     required: string;
+    nameRequired: string;
+    phonePlaceholder: string;
   };
   chat: {
     name: string;
@@ -160,6 +166,19 @@ export type Dictionary = {
     rateLimited: string;
     resize: string;
     resizeHeight: string;
+    statusSending: string;
+    statusSent: string;
+    statusFailed: string;
+    retry: string;
+    restoreDraft: string;
+    cancel: string;
+    cancelled: string;
+    timeoutError: string;
+    networkError: string;
+    modeAiUnavailable: string;
+    modeAutoresponderLimited: string;
+    modeDocAnalysisUnavailable: string;
+    modeDocProcessingError: string;
   };
 };
 
@@ -181,9 +200,9 @@ const dictionaries: Record<Locale, Dictionary> = {
       empty: "Пока нет доступных пакетов. Загляните позже.",
       addToCart: "В корзину",
       addedToCart: "Добавлено",
-      currencyLabel: "Валюта отображения",
+      currencyLabel: "Валюта",
       currencyHint:
-        "Пересчёт по ориентировочному курсу (≈). Заказ оформляется и оплачивается в валюте услуги — она указана под ценой.",
+        "Цены указаны в оригинальной валюте услуги без конвертации. Один заказ оформляется в одной валюте.",
       typeLabel: "Тип",
       typeAll: "Все",
       typeProduct: "Товар",
@@ -241,7 +260,7 @@ const dictionaries: Record<Locale, Dictionary> = {
         "Проверьте состав, укажите контакты — заказ сохранится, затем откроется мессенджер.",
       checkoutName: "Имя",
       checkoutPhone: "Телефон",
-      checkoutPhoneError: "Введите номер в формате +7XXXXXXXXXX",
+      checkoutPhoneError: getKzPhoneErrorMessage("ru"),
       checkoutSummary: "Ваш заказ",
       successTitle: "Заказ принят",
       successText: "Мы сохранили заявку. Откройте мессенджер, чтобы продолжить переписку.",
@@ -349,7 +368,7 @@ const dictionaries: Record<Locale, Dictionary> = {
       submit: "Отправить заявку",
       phoneLabel: "Телефон",
       nameLabel: "Имя",
-      successTitle: "Заявка отправлена",
+      successTitle: "Заявка принята",
       successText:
         "Мы свяжемся с вами в ближайшее время. Если срочно — позвоните или напишите в WhatsApp.",
       successShop: "Смотреть пакеты услуг",
@@ -440,6 +459,8 @@ const dictionaries: Record<Locale, Dictionary> = {
     form: {
       error: "Не удалось отправить. Позвоните нам или напишите в WhatsApp.",
       required: "Заполните обязательные поля",
+      nameRequired: "Укажите имя.",
+      phonePlaceholder: KZ_PHONE_PLACEHOLDER,
     },
     chat: {
       name: "AI",
@@ -478,6 +499,19 @@ const dictionaries: Record<Locale, Dictionary> = {
       rateLimited: "Слишком много сообщений. Подождите минуту и попробуйте снова.",
       resize: "Изменить ширину и высоту чата",
       resizeHeight: "Изменить высоту чата",
+      statusSending: "Отправка...",
+      statusSent: "Отправлено",
+      statusFailed: "Не отправлено",
+      retry: "Повторить",
+      restoreDraft: "Вернуть в ввод",
+      cancel: "Отменить",
+      cancelled: "Запрос отменён. Текст и вложения сохранены — можно повторить отправку.",
+      timeoutError: "Сервер не ответил вовремя. Сообщение и вложения сохранены — повторите отправку.",
+      networkError: "Ошибка сети. Проверьте подключение — сообщение и вложения сохранены для повтора.",
+      modeAiUnavailable: "AI временно недоступен · шаблонный ответ",
+      modeAutoresponderLimited: "Ограниченный режим автоответчика",
+      modeDocAnalysisUnavailable: "Анализ документа недоступен",
+      modeDocProcessingError: "Ошибка обработки документа",
     },
   },
   kk: {
@@ -497,9 +531,9 @@ const dictionaries: Record<Locale, Dictionary> = {
       empty: "Әзірге пакеттер жоқ. Кейінірек қайта кіріңіз.",
       addToCart: "Себетке",
       addedToCart: "Қосылды",
-      currencyLabel: "Көрсетілетін валюта",
+      currencyLabel: "Валюта",
       currencyHint:
-        "Шамамен бағаммен есептелген (≈). Тапсырыс қызмет валютасында рәсімделіп, төленеді — ол бағаның астында көрсетілген.",
+        "Бағалар айырбастаусыз қызметтің түпнұсқа валютасында көрсетілген. Бір тапсырыс бір валютада рәсімделеді.",
       typeLabel: "Түрі",
       typeAll: "Барлығы",
       typeProduct: "Тауар",
@@ -557,7 +591,7 @@ const dictionaries: Record<Locale, Dictionary> = {
         "Құрамды тексеріп, байланысты жазыңыз — тапсырыс сақталады, содан кейін мессенджер ашылады.",
       checkoutName: "Аты",
       checkoutPhone: "Телефон",
-      checkoutPhoneError: "Нөмірді +7XXXXXXXXXX форматында енгізіңіз",
+      checkoutPhoneError: getKzPhoneErrorMessage("kk"),
       checkoutSummary: "Тапсырысыңыз",
       successTitle: "Тапсырыс қабылданды",
       successText: "Өтінім сақталды. Жалғастыру үшін мессенджерді ашыңыз.",
@@ -665,7 +699,7 @@ const dictionaries: Record<Locale, Dictionary> = {
       submit: "Өтінім жіберу",
       phoneLabel: "Телефон",
       nameLabel: "Аты",
-      successTitle: "Өтінім жіберілді",
+      successTitle: "Өтінім қабылданды",
       successText:
         "Жақын арада хабарласамыз. Шұғыл болса — қоңырау шалыңыз немесе WhatsApp жазыңыз.",
       successShop: "Қызмет пакеттерін қарау",
@@ -756,6 +790,8 @@ const dictionaries: Record<Locale, Dictionary> = {
     form: {
       error: "Жіберу сәтсіз. Қоңырау шалыңыз немесе WhatsApp жазыңыз.",
       required: "Міндетті өрістерді толтырыңыз",
+      nameRequired: "Атыңызды көрсетіңіз.",
+      phonePlaceholder: KZ_PHONE_PLACEHOLDER,
     },
     chat: {
       name: "AI",
@@ -795,6 +831,19 @@ const dictionaries: Record<Locale, Dictionary> = {
         "Хабарлама тым көп. Бір минут күтіп, қайта көріңіз.",
       resize: "Чат ені мен биіктігін өзгерту",
       resizeHeight: "Чат биіктігін өзгерту",
+      statusSending: "Жіберілуде...",
+      statusSent: "Жіберілді",
+      statusFailed: "Жіберілмеді",
+      retry: "Қайта жіберу",
+      restoreDraft: "Енгізуге қайтару",
+      cancel: "Болдырмау",
+      cancelled: "Сұрау тоқтатылды. Мәтін мен тіркелген файлдар сақталды — қайта жіберуге болады.",
+      timeoutError: "Сервер уақытында жауап бермеді. Хабарлама мен файлдар сақталды — қайта жіберіңіз.",
+      networkError: "Желі қатесі. Байланысты тексеріңіз — хабарлама мен файлдар қайта жіберу үшін сақталды.",
+      modeAiUnavailable: "AI уақытша қолжетімсіз · шаблонды жауап",
+      modeAutoresponderLimited: "Шектеулі автожауап режимі",
+      modeDocAnalysisUnavailable: "Құжатты талдау қолжетімсіз",
+      modeDocProcessingError: "Құжатты өңдеу қатесі",
     },
   },
 };

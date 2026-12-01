@@ -1,8 +1,10 @@
 import {
+  groupMonetaryLinesByCurrency,
   normalizeCurrencyCode,
-  sumMonetaryLines,
+  type CurrencyBucketTotal,
   type DisplayCurrency,
 } from "@/lib/currency";
+import { majorToMinor, MINOR_FACTOR } from "@/lib/invoices/money";
 import { getProductsByIds } from "@/lib/products";
 import type { ProductType } from "@/lib/product-utils";
 import { PdfError } from "../errors";
@@ -26,7 +28,9 @@ export type QuotePdfLine = {
   includes?: string[];
   qty: number;
   unitPrice?: number;
+  unitPriceMinor?: number;
   lineTotal?: number;
+  lineTotalMinor?: number;
   currency?: DisplayCurrency;
 };
 
@@ -34,8 +38,12 @@ export type QuotePdfData = {
   items: QuotePdfLine[];
   itemsTotalQty: number;
   customerName?: string;
+  /** Populated when showPrices && showTotal && single currency */
   total?: number;
+  totalMinor?: number;
   currency?: DisplayCurrency;
+  /** Exact BigInt minor-unit totals grouped separately per currency (never converted) */
+  totalsByCurrency: CurrencyBucketTotal[];
   mixedCurrencies: boolean;
 };
 
@@ -62,6 +70,17 @@ export async function loadQuotePdfData(
   const mergedOrder: string[] = [];
   const qtyById = new Map<string, number>();
   for (const item of request.source.items) {
+    if (
+      typeof item.qty !== "number" ||
+      !Number.isInteger(item.qty) ||
+      item.qty <= 0
+    ) {
+      throw new PdfError(
+        "invalid_request",
+        400,
+        "Количество по каждой позиции должно быть положительным целым числом"
+      );
+    }
     const nextQty = (qtyById.get(item.productId) ?? 0) + item.qty;
     if (nextQty > MAX_QUOTE_QTY_PER_ITEM) {
       throw new PdfError(
@@ -116,18 +135,33 @@ export async function loadQuotePdfData(
 
     if (options.showPrices) {
       const currency = normalizeCurrencyCode(product.currency);
-      const unitPrice = Number(product.price) || 0;
-      base.unitPrice = unitPrice;
-      base.lineTotal = Math.round(unitPrice * qty * 100) / 100;
+      const unitPriceMinor = majorToMinor(Number(product.price) || 0);
+      const lineTotalMinor = Number(BigInt(unitPriceMinor) * BigInt(qty));
+      base.unitPriceMinor = unitPriceMinor;
+      base.unitPrice = unitPriceMinor / MINOR_FACTOR;
+      base.lineTotalMinor = lineTotalMinor;
+      base.lineTotal = lineTotalMinor / MINOR_FACTOR;
       base.currency = currency;
     }
 
     return base;
   });
 
+  const totalsByCurrency =
+    options.showPrices && options.showTotal
+      ? groupMonetaryLinesByCurrency(
+          orderedProducts.map((p) => ({
+            price: p.price,
+            qty: qtyById.get(p.id) ?? 1,
+            currency: p.currency,
+          }))
+        )
+      : [];
+
   const data: QuotePdfData = {
     items: lines,
     itemsTotalQty: lines.reduce((acc, item) => acc + item.qty, 0),
+    totalsByCurrency,
     mixedCurrencies: options.showPrices ? mixedCurrencies : false,
   };
 
@@ -135,16 +169,10 @@ export async function loadQuotePdfData(
     data.customerName = options.customerName;
   }
 
-  if (options.showPrices && options.showTotal) {
-    const computed = sumMonetaryLines(
-      orderedProducts.map((p) => ({
-        price: p.price,
-        qty: qtyById.get(p.id) ?? 1,
-        currency: p.currency,
-      }))
-    );
-    data.total = computed.total;
-    data.currency = normalizeCurrencyCode(computed.currency);
+  if (options.showPrices && options.showTotal && totalsByCurrency.length === 1) {
+    data.total = totalsByCurrency[0].total;
+    data.totalMinor = totalsByCurrency[0].totalMinor;
+    data.currency = totalsByCurrency[0].currency;
   }
 
   return { data };

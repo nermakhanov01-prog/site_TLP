@@ -1,12 +1,17 @@
-import { sendLeadToBitrix } from "@/lib/bitrix";
 import { upsertClientInTx } from "@/lib/clients";
 import { getDb, nextMonotonicIso, withImmediateTransaction } from "@/lib/db";
 import { generateSecureId } from "@/lib/id";
+import { enqueueOutboxTaskInTx } from "@/lib/integrations/outbox";
+import type { OutboxStatus } from "@/lib/integrations/types";
+import { nudgeOutboxWorker } from "@/lib/integrations/worker";
 import { isValidKzPhone, normalizePhoneKey } from "@/lib/phone";
-import { notifyTelegramOptional } from "@/lib/telegram";
 
 export type LeadStatus = "new" | "contacted" | "done";
-export type LeadDelivery = "pending" | "bitrix" | "local_only" | "bitrix_failed";
+export type LeadDelivery =
+  | OutboxStatus
+  | "bitrix"
+  | "local_only"
+  | "bitrix_failed";
 
 export type Lead = {
   id: string;
@@ -19,6 +24,7 @@ export type Lead = {
   status: LeadStatus;
   delivery: LeadDelivery;
   deliveryError?: string;
+  externalId?: string;
   createdAt: string;
   updatedAt: string;
   idempotencyKey?: string;
@@ -46,6 +52,7 @@ type LeadRow = {
   status: string;
   delivery: string;
   delivery_error: string | null;
+  external_id?: string | null;
   telegram_notified_at: string | null;
   idempotency_key: string | null;
   created_at: string;
@@ -54,6 +61,19 @@ type LeadRow = {
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const STATUSES: LeadStatus[] = ["new", "contacted", "done"];
+
+const VALID_DELIVERIES = new Set<LeadDelivery>([
+  "pending",
+  "processing",
+  "delivered",
+  "retry_scheduled",
+  "failed",
+  "configuration_required",
+  "delivery_unknown",
+  "bitrix",
+  "local_only",
+  "bitrix_failed",
+]);
 
 export function isLeadStatus(value: unknown): value is LeadStatus {
   return STATUSES.includes(value as LeadStatus);
@@ -64,15 +84,10 @@ function normalizeStatus(value: unknown): LeadStatus {
 }
 
 function normalizeDelivery(value: unknown): LeadDelivery {
-  if (
-    value === "pending" ||
-    value === "bitrix" ||
-    value === "local_only" ||
-    value === "bitrix_failed"
-  ) {
-    return value;
+  if (typeof value === "string" && VALID_DELIVERIES.has(value as LeadDelivery)) {
+    return value as LeadDelivery;
   }
-  return "local_only";
+  return "pending";
 }
 
 function normalizeAnswers(raw: unknown): Record<string, string> | undefined {
@@ -127,6 +142,7 @@ function rowToLead(row: LeadRow): Lead {
     status: normalizeStatus(row.status),
     delivery: normalizeDelivery(row.delivery),
     ...(row.delivery_error ? { deliveryError: row.delivery_error } : {}),
+    ...(row.external_id ? { externalId: row.external_id } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at || row.created_at,
     ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
@@ -157,16 +173,17 @@ export async function getLeadById(id: string): Promise<Lead | null> {
 }
 
 /**
- * Guaranteed lead intake backed by SQLite:
+ * Transactional Outbox lead intake:
  * 1. Validates name + KZ phone
- * 2. Atomically persists lead + client inside one `BEGIN IMMEDIATE` transaction
- * 3. Releases DB lock before calling external Bitrix24 & Telegram APIs
- * 4. Records final delivery state atomically without ever losing the lead
+ * 2. Atomically persists lead (`delivery = 'pending'`), CRM client, and outbox delivery tasks
+ *    (`bitrix24` + `telegram`) inside a single `BEGIN IMMEDIATE` SQLite transaction
+ * 3. Never blocks lead acceptance on external Bitrix24 / Telegram network calls
+ * 4. Wakes up the background `OutboxWorker` after transaction commit
  */
 export async function submitLead(input: SubmitLeadInput): Promise<{
   ok: true;
   lead: Lead;
-  mode: "bitrix" | "fallback" | "local_backup";
+  queued: boolean;
   replayed: boolean;
 }> {
   const name = input.name.trim().slice(0, 120);
@@ -190,6 +207,7 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
 
   const txResult = withImmediateTransaction((db) => {
     const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     if (idempotencyKey) {
       const existingRow = db
@@ -199,38 +217,21 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
       if (existingRow) {
         const ageMs = nowMs - new Date(existingRow.created_at).getTime();
         if (ageMs <= IDEMPOTENCY_TTL_MS) {
-          const existing = rowToLead(existingRow);
-          const stalePending =
-            existing.delivery === "pending" &&
-            nowMs - new Date(existing.updatedAt).getTime() > 30_000;
-          if (existing.delivery !== "bitrix_failed" && !stalePending) {
-            return {
-              lead: existing,
-              replayed: true,
-              retryingExisting: false,
-              wasStalePending: false,
-              alreadyNotifiedTelegram: Boolean(existingRow.telegram_notified_at),
-            };
-          }
-
-          const nextUpdated = nextMonotonicIso(existing.updatedAt);
-          db.prepare(
-            `UPDATE leads
-             SET delivery = 'pending', delivery_error = NULL, updated_at = ?
-             WHERE id = ?`
-          ).run(nextUpdated, existing.id);
-
+          enqueueOutboxTaskInTx(db, {
+            eventType: "lead.created",
+            destination: "bitrix24",
+            entityId: existingRow.id,
+            nowIso,
+          });
+          enqueueOutboxTaskInTx(db, {
+            eventType: "lead.created",
+            destination: "telegram",
+            entityId: existingRow.id,
+            nowIso,
+          });
           return {
-            lead: {
-              ...existing,
-              delivery: "pending" as const,
-              deliveryError: undefined,
-              updatedAt: nextUpdated,
-            },
-            replayed: false,
-            retryingExisting: true,
-            wasStalePending: stalePending,
-            alreadyNotifiedTelegram: Boolean(existingRow.telegram_notified_at),
+            lead: rowToLead(existingRow),
+            replayed: true,
           };
         }
 
@@ -240,7 +241,6 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
       }
     }
 
-    const nowIso = new Date(nowMs).toISOString();
     const created: Lead = {
       id: makeLeadId(),
       name,
@@ -259,9 +259,9 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
     db.prepare(
       `INSERT INTO leads (
         id, name, phone, phone_key, message, locale, source,
-        answers_json, status, delivery, delivery_error,
+        answers_json, status, delivery, delivery_error, external_id,
         telegram_notified_at, idempotency_key, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?, ?)`
     ).run(
       created.id,
       created.name,
@@ -272,7 +272,6 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
       created.source,
       created.answers ? JSON.stringify(created.answers) : null,
       created.status,
-      created.delivery,
       idempotencyKey ?? null,
       created.createdAt,
       created.updatedAt
@@ -285,105 +284,34 @@ export async function submitLead(input: SubmitLeadInput): Promise<{
       live: true,
     });
 
+    enqueueOutboxTaskInTx(db, {
+      eventType: "lead.created",
+      destination: "bitrix24",
+      entityId: created.id,
+      nowIso,
+    });
+
+    enqueueOutboxTaskInTx(db, {
+      eventType: "lead.created",
+      destination: "telegram",
+      entityId: created.id,
+      nowIso,
+    });
+
     return {
       lead: created,
       replayed: false,
-      retryingExisting: false,
-      wasStalePending: false,
-      alreadyNotifiedTelegram: false,
     };
   });
 
-  if (txResult.replayed) {
-    return {
-      ok: true,
-      lead: txResult.lead,
-      mode: txResult.lead.delivery === "bitrix" ? "bitrix" : "fallback",
-      replayed: true,
-    };
-  }
+  nudgeOutboxWorker();
 
-  let savedLead = txResult.lead;
-  let delivery: LeadDelivery = "local_only";
-  let deliveryError: string | undefined;
-  let mode: "bitrix" | "fallback" | "local_backup" = "fallback";
-
-  try {
-    const bitrixRes = await sendLeadToBitrix({
-      name: savedLead.name,
-      phone: savedLead.phone,
-      message: savedLead.message,
-      locale: savedLead.locale,
-      source: savedLead.source,
-      answers: savedLead.answers,
-    });
-    delivery = bitrixRes.mode === "bitrix" ? "bitrix" : "local_only";
-    mode = bitrixRes.mode;
-  } catch (error) {
-    delivery = "bitrix_failed";
-    mode = "local_backup";
-    deliveryError =
-      error instanceof Error ? error.message.slice(0, 240) : "bitrix_error";
-    console.error("[leads:bitrix-delivery-failed-saved-locally]", error);
-  }
-
-  let telegramSentAt: string | null = null;
-  if (
-    !txResult.alreadyNotifiedTelegram &&
-    (!txResult.retryingExisting || txResult.wasStalePending)
-  ) {
-    const answerLines = savedLead.answers
-      ? Object.entries(savedLead.answers).map(([k, v]) => `• ${k}: ${v}`)
-      : [];
-
-    const sent = await notifyTelegramOptional(
-      [
-        `Новая заявка #${savedLead.id} (${savedLead.source})`,
-        `Имя: ${savedLead.name}`,
-        `Телефон: ${savedLead.phone}`,
-        savedLead.message ? `Сообщение: ${savedLead.message}` : "",
-        ...answerLines,
-        delivery === "bitrix_failed"
-          ? "Внимание: Bitrix24 временно недоступен, заявка сохранена в локальной админке."
-          : "",
-      ].filter(Boolean)
-    );
-    if (sent) {
-      telegramSentAt = new Date().toISOString();
-    }
-  }
-
-  savedLead = withImmediateTransaction((db) => {
-    const row = db
-      .prepare("SELECT * FROM leads WHERE id = ?")
-      .get(savedLead.id) as LeadRow | undefined;
-    if (!row) return savedLead;
-
-    const nextUpdated = nextMonotonicIso(row.updated_at);
-    db.prepare(
-      `UPDATE leads
-       SET delivery = ?,
-           delivery_error = ?,
-           telegram_notified_at = COALESCE(telegram_notified_at, ?),
-           updated_at = ?
-       WHERE id = ?`
-    ).run(
-      delivery,
-      deliveryError ?? null,
-      telegramSentAt,
-      nextUpdated,
-      savedLead.id
-    );
-
-    return rowToLead({
-      ...row,
-      delivery,
-      delivery_error: deliveryError ?? null,
-      updated_at: nextUpdated,
-    });
-  });
-
-  return { ok: true, lead: savedLead, mode, replayed: false };
+  return {
+    ok: true,
+    lead: txResult.lead,
+    queued: true,
+    replayed: txResult.replayed,
+  };
 }
 
 export async function updateLeadStatus(

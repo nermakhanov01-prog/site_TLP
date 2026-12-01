@@ -1,11 +1,11 @@
-import type { AIContext, AILocale, AnyAITool } from "../types";
 import {
-  basePersonaBlock,
-  companyContactsModule,
-  defaultPromptModules,
-  legalGuardrailsModule,
-  type PromptModule,
-} from "./knowledge";
+  AIAbortError,
+  AIGuardrailError,
+  isAbortError,
+  logSafeAIDiagnostic,
+} from "../errors";
+import type { AIContext, AnyAITool } from "../types";
+import { defaultPromptModules, type PromptModule } from "./knowledge";
 
 export class PromptBuilder {
   private readonly modules: PromptModule[];
@@ -24,34 +24,51 @@ export class PromptBuilder {
     return this;
   }
 
-  async build(context: AIContext, tools: AnyAITool[] = []): Promise<string> {
+  async build(
+    context: AIContext,
+    tools: AnyAITool[] = [],
+    signal?: AbortSignal
+  ): Promise<string> {
     const renderedBlocks: string[] = [];
 
     for (const mod of this.modules) {
+      if (signal?.aborted) {
+        throw new AIAbortError();
+      }
       try {
         const text = await mod.render(context, tools);
-        if (text && text.trim()) {
-          renderedBlocks.push(text.trim());
+        const trimmed = text?.trim() || "";
+        if (trimmed) {
+          renderedBlocks.push(trimmed);
+        } else if (mod.required && !mod.allowEmpty) {
+          throw new AIGuardrailError(
+            mod.id,
+            "required_prompt_module_empty",
+            503,
+            `Required prompt module "${mod.id}" returned empty content`
+          );
         }
       } catch (error) {
-        console.error(`[ai-core:prompt:${mod.id}]`, error);
+        if (isAbortError(error)) {
+          throw error instanceof AIAbortError ? error : new AIAbortError();
+        }
+        if (error instanceof AIGuardrailError) {
+          throw error;
+        }
+        logSafeAIDiagnostic(`prompt:${mod.id}`, error, {
+          required: Boolean(mod.required),
+        });
+        if (mod.required) {
+          throw new AIGuardrailError(
+            mod.id,
+            "required_prompt_module_failed",
+            503,
+            `Required prompt module "${mod.id}" failed`
+          );
+        }
       }
     }
 
     return renderedBlocks.join("\n\n");
   }
-}
-
-/**
- * Synchronous base prompt helper (used for lightweight callers / backwards compatibility).
- */
-export function buildStaticSystemPrompt(locale: AILocale): string {
-  const ctx: AIContext = { locale, channel: "web" };
-  return [
-    basePersonaBlock(locale),
-    String(legalGuardrailsModule.render(ctx, []) || ""),
-    String(companyContactsModule.render(ctx, []) || ""),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
 }

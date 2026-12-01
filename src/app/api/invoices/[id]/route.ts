@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
+import { extractIfUpdatedAt, jsonOk, runInvoiceRoute } from "@/lib/invoices/http";
 import { parseDraftInput, parseEntityId } from "@/lib/invoices/input";
 import {
   deleteDraft,
@@ -29,13 +29,7 @@ export async function PUT(request: NextRequest, { params }: Ctx) {
     { kind: "write", mutation: true, body: true },
     async ({ body }) => {
       const id = parseEntityId((await params).id, "id");
-      let ifUpdatedAt: string | undefined;
-      let payload = body;
-      if (body && typeof body === "object" && !Array.isArray(body)) {
-        const { ifUpdatedAt: guard, ...rest } = body as Record<string, unknown>;
-        if (typeof guard === "string") ifUpdatedAt = guard;
-        payload = rest;
-      }
+      const { ifUpdatedAt, payload } = extractIfUpdatedAt(request, body);
       const invoice = updateDraft(id, parseDraftInput(payload), { ifUpdatedAt });
       return jsonOk({ invoice });
     }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { UiFetchStatus } from "@/lib/api/client";
 import { formatMinor } from "@/lib/invoices/money";
 import type { InvoiceListRow } from "@/lib/invoices/types";
 import type { Product } from "@/lib/product-utils";
@@ -28,6 +29,11 @@ type Props = {
   onUnauthorized: () => void;
 };
 
+type BlockedPdfFallback = {
+  url: string;
+  filename: string;
+};
+
 const PAGE_SIZE = 30;
 
 const FILTERS: Array<[string, string]> = [
@@ -43,7 +49,8 @@ const FILTERS: Array<[string, string]> = [
 export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }: Props) {
   const [rows, setRows] = useState<InvoiceListRow[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [viewStatus, setViewStatus] = useState<UiFetchStatus>("loading");
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [error, setError] = useState("");
   const [notMigrated, setNotMigrated] = useState(false);
   const [query, setQuery] = useState("");
@@ -53,8 +60,26 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
   const [editor, setEditor] = useState<{ id: string | null; prefill?: InvoicePrefill } | null>(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [banner, setBanner] = useState("");
+  const [blockedPdf, setBlockedPdf] = useState<BlockedPdfFallback | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const requestSeq = useRef(0);
+  const hasLoadedRef = useRef(false);
+
+  const revokeBlockedPdf = useCallback(() => {
+    setBlockedPdf((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      setBlockedPdf((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 300);
@@ -64,7 +89,9 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
   const load = useCallback(
     async (append = false, offset = 0) => {
       const seq = ++requestSeq.current;
-      setLoading(true);
+      if (!hasLoadedRef.current) {
+        setViewStatus("loading");
+      }
       try {
         const result = await invoiceApi.list({
           q: debouncedQuery || undefined,
@@ -73,25 +100,39 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
           offset,
           limit: PAGE_SIZE,
         });
-        if (seq !== requestSeq.current) return; // a newer request superseded this one
+        if (seq !== requestSeq.current) return;
+        hasLoadedRef.current = true;
+        setHasLoadedOnce(true);
         setNotMigrated(false);
         setError("");
         setTotal(result.total);
-        setRows((prev) => (append ? [...prev, ...result.rows] : result.rows));
+        setRows((prev) => {
+          const next = append ? [...prev, ...result.rows] : result.rows;
+          setViewStatus(next.length === 0 ? "empty" : "success");
+          return next;
+        });
       } catch (err) {
         if (seq !== requestSeq.current) return;
         if (err instanceof InvoiceApiError) {
-          if (err.status === 401) return onUnauthorized();
-          if (err.status === 503) {
+          if (err.status === 401) {
+            setViewStatus("unauthorized");
+            onUnauthorized();
+            return;
+          }
+          if (err.status === 503 && err.code === "module_not_migrated") {
             setNotMigrated(true);
             return;
           }
           setError(err.message);
+          if (err.status === 403) {
+            setViewStatus("forbidden");
+          } else {
+            setViewStatus(hasLoadedRef.current ? "stale" : "error");
+          }
           return;
         }
-        setError("Не удалось загрузить счета");
-      } finally {
-        if (seq === requestSeq.current) setLoading(false);
+        setError("Не удалось загрузить счета. Проверьте подключение и повторите.");
+        setViewStatus(hasLoadedRef.current ? "stale" : "error");
       }
     },
     [debouncedQuery, status, orderFilter, onUnauthorized]
@@ -122,7 +163,7 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
       await load();
     } catch (err) {
       if (err instanceof InvoiceApiError && err.status === 401) return onUnauthorized();
-      setBanner(err instanceof Error ? err.message : "Не удалось удалить");
+      setBanner(err instanceof Error ? err.message : "Не удалось удалить черновик");
     } finally {
       setBusyId(null);
     }
@@ -136,7 +177,7 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
       setEditor({ id: invoice.id });
     } catch (err) {
       if (err instanceof InvoiceApiError && err.status === 401) return onUnauthorized();
-      setBanner(err instanceof Error ? err.message : "Не удалось дублировать");
+      setBanner(err instanceof Error ? err.message : "Не удалось дублировать счёт");
     } finally {
       setBusyId(null);
     }
@@ -144,11 +185,19 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
 
   async function openPdf(row: InvoiceListRow) {
     setBusyId(row.id);
+    revokeBlockedPdf();
     try {
-      const { blob } = await invoiceApi.pdfBlob(row.id);
+      const { blob, filename } = await invoiceApi.pdfBlob(row.id);
       const url = URL.createObjectURL(blob);
-      window.open(url, "_blank", "noopener");
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const popup = window.open(url, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        setBlockedPdf({ url, filename });
+        setBanner(
+          "Браузер заблокировал всплывающее окно PDF. Откройте файл напрямую или скачайте его ниже."
+        );
+      } else {
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
     } catch (err) {
       if (err instanceof InvoiceApiError && err.status === 401) return onUnauthorized();
       setBanner(err instanceof Error ? err.message : "Не удалось открыть PDF");
@@ -158,6 +207,8 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
   }
 
   if (notMigrated) return <ModuleNotReady />;
+
+  const isLoading = viewStatus === "loading";
 
   return (
     <div className="space-y-4">
@@ -222,26 +273,87 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
       </div>
 
       {banner && (
-        <p role="alert" className="border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          {banner}{" "}
-          <button type="button" className="underline" onClick={() => setBanner("")}>
-            закрыть
-          </button>
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
-          {error}
-        </p>
+        <div role="alert" className="border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{banner}</span>
+            <button
+              type="button"
+              className="text-xs underline"
+              onClick={() => {
+                setBanner("");
+                revokeBlockedPdf();
+              }}
+            >
+              закрыть
+            </button>
+          </div>
+          {blockedPdf && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <a
+                href={blockedPdf.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="border border-amber-400 bg-white px-3 py-1 text-xs font-medium text-navy hover:border-navy"
+              >
+                Открыть PDF в новой вкладке
+              </a>
+              <a
+                href={blockedPdf.url}
+                download={blockedPdf.filename}
+                className="bg-navy px-3 py-1 text-xs text-white"
+              >
+                Скачать PDF
+              </a>
+            </div>
+          )}
+        </div>
       )}
 
-      {rows.length === 0 && !loading && !error ? (
+      {viewStatus === "stale" && error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+        >
+          <span>Показаны ранее загруженные счета (данные могут быть неактуальны): {error}</span>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="border border-amber-400 bg-white px-3 py-1 text-xs font-medium text-navy hover:border-navy"
+          >
+            Повторить
+          </button>
+        </div>
+      )}
+
+      {(viewStatus === "error" || viewStatus === "forbidden") && error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border border-red-200 bg-red-50 px-4 py-4 text-sm text-red-800"
+        >
+          <span>{error}</span>
+          {viewStatus === "error" && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100"
+            >
+              Повторить
+            </button>
+          )}
+        </div>
+      )}
+
+      {isLoading && !hasLoadedOnce ? (
+        <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
+          Загрузка счетов…
+        </p>
+      ) : viewStatus === "empty" ? (
         <p className="border border-line bg-white px-5 py-10 text-center text-sm text-muted">
           {debouncedQuery || status || orderFilter
             ? "По выбранным условиям счетов нет"
             : "Счетов пока нет. Создайте первый кнопкой «Новый счёт» или из карточки заказа."}
         </p>
-      ) : (
+      ) : rows.length > 0 ? (
         <div className="overflow-x-auto border border-line bg-white">
           <table className="w-full min-w-[56rem] text-left text-sm">
             <thead className="bg-ivory text-xs uppercase tracking-wide text-muted">
@@ -321,13 +433,13 @@ export function InvoicesTab({ catalog, intent, onIntentHandled, onUnauthorized }
             </tbody>
           </table>
         </div>
-      )}
+      ) : null}
 
       <div className="flex items-center justify-between text-xs text-muted">
         <span>
-          {loading ? "Загрузка…" : `Показано ${rows.length} из ${total}`}
+          {isLoading ? "Загрузка…" : `Показано ${rows.length} из ${total}`}
         </span>
-        {rows.length < total && !loading && (
+        {rows.length < total && !isLoading && (
           <button
             type="button"
             onClick={() => void load(true, rows.length)}

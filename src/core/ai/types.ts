@@ -66,10 +66,29 @@ export type AIAction = {
   variant?: "primary" | "outline";
 };
 
+export type AIMode =
+  | "ai_available"
+  | "ai_unavailable"
+  | "autoresponder_limited"
+  | "document_analysis_unavailable"
+  | "document_processing_error";
+
+export type AIDegradedReason =
+  | "api_key_missing"
+  | "budget_exceeded"
+  | "provider_timeout"
+  | "provider_rate_limited"
+  | "provider_error"
+  | "invalid_provider_response"
+  | "document_error"
+  | "partial_tool_failure";
+
 export type AIContext = {
   locale: AILocale;
   channel: AIChannel;
   sessionId?: string;
+  /** Stable per-message idempotency key from the client (survives retries of the same turn) */
+  turnId?: string;
   metadata?: Record<string, unknown>;
   /** Only the rule-based fallback answers (e.g. the daily LLM budget is spent) */
   fallbackOnly?: boolean;
@@ -136,6 +155,11 @@ export type AIProviderGenerateOutput = {
   actions?: AIAction[];
   provider: string;
   model?: string;
+  /** Set when a non-primary fallback generated the output instead of a primary LLM */
+  fallbackUsed?: boolean;
+  /** Structured reason why primary LLM was unavailable or failed */
+  degradedReason?: AIDegradedReason;
+  retryAfterSec?: number;
 };
 
 export interface AIProvider {
@@ -156,6 +180,8 @@ export type AIRunRequest = {
   locale?: string;
   channel?: AIChannel;
   sessionId?: string;
+  /** Stable per-message client ID used for retry idempotency */
+  turnId?: string;
   metadata?: Record<string, unknown>;
   /** Aborted when the client disconnects: remaining LLM calls are skipped */
   signal?: AbortSignal;
@@ -173,6 +199,7 @@ export type AIToolTrace = {
   tool: string;
   durationMs: number;
   ok: boolean;
+  error?: string;
 };
 
 /** Per-attachment processing summary returned to the client so it can keep document context in history. */
@@ -193,6 +220,14 @@ export type AIResponse = {
   actions: AIAction[];
   provider: string;
   model?: string;
+  /** Explicit operational mode so UI never misrepresents fallback/errors as full AI */
+  mode: AIMode;
+  /** True whenever response did not come from a primary LLM */
+  isFallback: boolean;
+  /** Machine-readable reason when mode !== "ai_available" */
+  degradedReason?: AIDegradedReason;
+  /** Honest localized banner/notice shown to the user when degraded or document failed */
+  notice?: string;
   toolTraces: AIToolTrace[];
   attachments?: AIProcessedAttachment[];
 };
@@ -204,6 +239,11 @@ export type AIMiddlewareState = {
 
 export type AIMiddleware = {
   name: string;
+  /**
+   * Required (critical) middlewares fail closed: if they throw, execution stops immediately.
+   * Optional middlewares (`required: false` / omitted) log a safe diagnostic and continue.
+   */
+  required?: boolean;
   beforeRun?: (
     state: AIMiddlewareState
   ) => Promise<AIMiddlewareState | void> | AIMiddlewareState | void;

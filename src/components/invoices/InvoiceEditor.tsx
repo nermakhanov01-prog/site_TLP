@@ -26,7 +26,15 @@ import {
   type Invoice,
   type InvoiceLocale,
 } from "@/lib/invoices/types";
-import { addDaysIso, todayInAlmaty } from "@/lib/invoices/validators";
+import {
+  addDaysIso,
+  todayInAlmaty,
+  validatePhoneLoose,
+} from "@/lib/invoices/validators";
+import {
+  getBusinessPhoneErrorMessage,
+  KZ_PHONE_PLACEHOLDER,
+} from "@/lib/phone";
 import type { Product } from "@/lib/product-utils";
 import { InvoiceApiError, invoiceApi } from "./api";
 import { Modal } from "./Modal";
@@ -307,6 +315,13 @@ export function InvoiceEditor({
       if (discountType === "fixed") discountValue = parseDecimalToMinor(discountInput || "0");
     } catch {
       fields.push("discountValue");
+    }
+    if (customerPhone.trim() && !validatePhoneLoose(customerPhone)) {
+      return {
+        ok: false,
+        fields: ["customer.phone"],
+        message: getBusinessPhoneErrorMessage("ru"),
+      };
     }
     if (fields.length > 0) {
       return {
@@ -628,7 +643,9 @@ export function InvoiceEditor({
                 <Field label="Телефон">
                   <input
                     value={customerPhone}
-                    maxLength={40}
+                    inputMode="tel"
+                    placeholder={KZ_PHONE_PLACEHOLDER}
+                    maxLength={25}
                     onChange={(e) => {
                       markDirty();
                       setCustomerPhone(e.target.value);
