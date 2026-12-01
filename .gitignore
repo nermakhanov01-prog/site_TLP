@@ -85,3 +85,12 @@ yarn-error.log*
 # typescript & generated Next.js types
 *.tsbuildinfo
 next-env.d.ts
+
+# internal audit & stage reports (kept locally, not published)
+*.zip
+/STAGE_*_REPORT.md
+/FINAL_AUDIT_REPORT.md
+/ISSUE_VERIFICATION_MATRIX.md
+/NEW_FINDINGS.md
+/PRODUCTION_RELEASE_CHECKLIST.md
+/BEFORE_AFTER_COMPARISON.md
